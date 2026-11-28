@@ -2197,6 +2197,20 @@ Public Class EbookScannerForm
     Inherits Form
     Private _parentForm As MainForm
 
+    ' Saved Searches & Resumable Scan State
+    Private cmbSavedSearches As ComboBox
+    Private btnSaveSearch As Button
+    Private btnLoadSearch As Button
+    Private btnDeleteSearch As Button
+    Private btnResumeScan As Button
+
+    Private _isScanning As Boolean = False
+    Private _pauseRequested As Boolean = False
+    Private _pendingDirs As New List(Of KeyValuePair(Of String, String))()
+    Private _pendingFiles As New List(Of KeyValuePair(Of String, String))()
+    Private _completedDirs As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+    Private _currentSessionStatus As String = "Idle"
+
     ' Left Configuration Panel Controls
     Private lstFolders As ListBox
     Private btnAddFolder As Button
@@ -2241,6 +2255,8 @@ Public Class EbookScannerForm
         _parentForm = parent
         InitializeComponent()
         LoadSavedFoldersAndLibraries()
+        RefreshSavedSearchesDropdown()
+        TryAutoLoadCheckpointIndicator()
         ThemeManager.ApplyTheme(Me)
     End Sub
 
@@ -2256,6 +2272,7 @@ Public Class EbookScannerForm
             .Name = "pnlTopBanner",
             .Dock = DockStyle.Top,
             .Height = 68,
+            .Width = 1144,
             .BackColor = Color.FromArgb(30, 41, 59),
             .Padding = New Padding(16, 10, 16, 10)
         }
@@ -2271,34 +2288,54 @@ Public Class EbookScannerForm
         pnlTop.Controls.Add(lblHeader)
 
         lblScanSummary = New Label() With {
-            .Text = "Select folders or drives on the left, then click 'Scan PC for eBooks' or 'Verify Existing Library Links'.",
+            .Text = "Select folders or drives on the left, then click 'Scan PC' or load a saved search / checkpoint.",
             .ForeColor = Color.FromArgb(148, 163, 184),
             .Font = New Font("Segoe UI", 8.5F),
             .Location = New Point(18, 38),
+            .MaximumSize = New Size(470, 0),
             .AutoSize = True
         }
         pnlTop.Controls.Add(lblScanSummary)
 
         btnStartScan = New Button() With {
-            .Text = "🚀 Scan PC for eBooks",
-            .Location = New Point(560, 16),
-            .Width = 175,
+            .Text = "🚀 Scan PC",
+            .Location = New Point(pnlTop.ClientSize.Width - 650, 16),
+            .Width = 135,
             .Height = 36,
+            .Anchor = AnchorStyles.Top Or AnchorStyles.Right,
             .BackColor = Color.FromArgb(37, 99, 235),
             .ForeColor = Color.White,
             .FlatStyle = FlatStyle.Flat,
-            .Font = New Font("Segoe UI Semibold", 9.5F, FontStyle.Bold),
+            .Font = New Font("Segoe UI Semibold", 9.0F, FontStyle.Bold),
             .Cursor = Cursors.Hand
         }
         btnStartScan.FlatAppearance.BorderSize = 0
         AddHandler btnStartScan.Click, AddressOf btnStartScan_Click
         pnlTop.Controls.Add(btnStartScan)
 
-        btnVerifyExistingLinks = New Button() With {
-            .Text = "🔗 Verify & Heal Library Links",
-            .Location = New Point(745, 16),
-            .Width = 200,
+        btnResumeScan = New Button() With {
+            .Text = "▶ Resume Scan",
+            .Location = New Point(pnlTop.ClientSize.Width - 507, 16),
+            .Width = 145,
             .Height = 36,
+            .Anchor = AnchorStyles.Top Or AnchorStyles.Right,
+            .BackColor = Color.FromArgb(217, 119, 6),
+            .ForeColor = Color.White,
+            .FlatStyle = FlatStyle.Flat,
+            .Font = New Font("Segoe UI Semibold", 9.0F, FontStyle.Bold),
+            .Cursor = Cursors.Hand,
+            .Enabled = False
+        }
+        btnResumeScan.FlatAppearance.BorderSize = 0
+        AddHandler btnResumeScan.Click, AddressOf btnResumeScan_Click
+        pnlTop.Controls.Add(btnResumeScan)
+
+        btnVerifyExistingLinks = New Button() With {
+            .Text = "🔗 Verify Links",
+            .Location = New Point(pnlTop.ClientSize.Width - 354, 16),
+            .Width = 155,
+            .Height = 36,
+            .Anchor = AnchorStyles.Top Or AnchorStyles.Right,
             .BackColor = Color.FromArgb(13, 148, 136),
             .ForeColor = Color.White,
             .FlatStyle = FlatStyle.Flat,
@@ -2310,10 +2347,11 @@ Public Class EbookScannerForm
         pnlTop.Controls.Add(btnVerifyExistingLinks)
 
         btnAiEnrichSelected = New Button() With {
-            .Text = "✨ Enrich & Categorize (Online/AI)",
-            .Location = New Point(955, 16),
-            .Width = 180,
+            .Text = "✨ Enrich (Online/AI)",
+            .Location = New Point(pnlTop.ClientSize.Width - 191, 16),
+            .Width = 175,
             .Height = 36,
+            .Anchor = AnchorStyles.Top Or AnchorStyles.Right,
             .BackColor = Color.FromArgb(124, 58, 237),
             .ForeColor = Color.White,
             .FlatStyle = FlatStyle.Flat,
@@ -2324,35 +2362,95 @@ Public Class EbookScannerForm
         AddHandler btnAiEnrichSelected.Click, AddressOf btnAiEnrichSelected_Click
         pnlTop.Controls.Add(btnAiEnrichSelected)
 
-        ' Left Settings Sidebar
+        ' Left Settings Sidebar (Scrollable to fit Saved Searches + all scanner options cleanly)
         Dim pnlLeft As New Panel() With {
             .Dock = DockStyle.Left,
             .Width = 295,
             .Padding = New Padding(12),
+            .AutoScroll = True,
+            .AutoScrollMargin = New Size(0, 14),
             .BorderStyle = BorderStyle.FixedSingle
         }
         Me.Controls.Add(pnlLeft)
 
+        ' Saved Searches & Resume Section
+        Dim lblSavedSearches As New Label() With {
+            .Text = "SAVED SEARCHES & RESUME",
+            .Font = New Font("Segoe UI Semibold", 8.5F, FontStyle.Bold),
+            .Location = New Point(12, 10),
+            .AutoSize = True
+        }
+        pnlLeft.Controls.Add(lblSavedSearches)
+
+        cmbSavedSearches = New ComboBox() With {
+            .Location = New Point(12, 30),
+            .Width = 252,
+            .DropDownStyle = ComboBoxStyle.DropDownList
+        }
+        pnlLeft.Controls.Add(cmbSavedSearches)
+
+        btnSaveSearch = New Button() With {
+            .Text = "💾 Save",
+            .Location = New Point(12, 58),
+            .Width = 82,
+            .Height = 26,
+            .FlatStyle = FlatStyle.Flat,
+            .BackColor = Color.FromArgb(37, 99, 235),
+            .ForeColor = Color.White,
+            .Font = New Font("Segoe UI", 8.0F, FontStyle.Bold)
+        }
+        btnSaveSearch.FlatAppearance.BorderSize = 0
+        AddHandler btnSaveSearch.Click, AddressOf btnSaveSearch_Click
+        pnlLeft.Controls.Add(btnSaveSearch)
+
+        btnLoadSearch = New Button() With {
+            .Text = "📂 Load",
+            .Location = New Point(98, 58),
+            .Width = 82,
+            .Height = 26,
+            .FlatStyle = FlatStyle.Flat,
+            .BackColor = Color.FromArgb(13, 148, 136),
+            .ForeColor = Color.White,
+            .Font = New Font("Segoe UI", 8.0F, FontStyle.Bold)
+        }
+        btnLoadSearch.FlatAppearance.BorderSize = 0
+        AddHandler btnLoadSearch.Click, AddressOf btnLoadSearch_Click
+        pnlLeft.Controls.Add(btnLoadSearch)
+
+        btnDeleteSearch = New Button() With {
+            .Text = "🗑 Delete",
+            .Location = New Point(184, 58),
+            .Width = 80,
+            .Height = 26,
+            .FlatStyle = FlatStyle.Flat,
+            .BackColor = Color.FromArgb(198, 40, 40),
+            .ForeColor = Color.White,
+            .Font = New Font("Segoe UI", 8.0F, FontStyle.Bold)
+        }
+        btnDeleteSearch.FlatAppearance.BorderSize = 0
+        AddHandler btnDeleteSearch.Click, AddressOf btnDeleteSearch_Click
+        pnlLeft.Controls.Add(btnDeleteSearch)
+
         Dim lblFolders As New Label() With {
             .Text = "1. FOLDERS TO SCAN",
             .Font = New Font("Segoe UI Semibold", 8.5F, FontStyle.Bold),
-            .Location = New Point(12, 10),
+            .Location = New Point(12, 104),
             .AutoSize = True
         }
         pnlLeft.Controls.Add(lblFolders)
 
         lstFolders = New ListBox() With {
-            .Location = New Point(12, 30),
-            .Width = 268,
-            .Height = 110,
+            .Location = New Point(12, 124),
+            .Width = 252,
+            .Height = 96,
             .HorizontalScrollbar = True
         }
         pnlLeft.Controls.Add(lstFolders)
 
         btnAddFolder = New Button() With {
-            .Text = "➕ Add Folder...",
-            .Location = New Point(12, 144),
-            .Width = 100,
+            .Text = "➕ Add...",
+            .Location = New Point(12, 224),
+            .Width = 92,
             .Height = 27,
             .FlatStyle = FlatStyle.Flat,
             .BackColor = Color.FromArgb(46, 125, 50),
@@ -2365,8 +2463,8 @@ Public Class EbookScannerForm
 
         btnRemoveFolder = New Button() With {
             .Text = "✖ Remove",
-            .Location = New Point(116, 144),
-            .Width = 75,
+            .Location = New Point(108, 224),
+            .Width = 72,
             .Height = 27,
             .FlatStyle = FlatStyle.Flat,
             .BackColor = Color.FromArgb(198, 40, 40),
@@ -2379,8 +2477,8 @@ Public Class EbookScannerForm
 
         btnAddDefaultFolders = New Button() With {
             .Text = "↺ Defaults",
-            .Location = New Point(195, 144),
-            .Width = 85,
+            .Location = New Point(184, 224),
+            .Width = 80,
             .Height = 27,
             .FlatStyle = FlatStyle.Flat,
             .BackColor = Color.FromArgb(100, 116, 139),
@@ -2393,8 +2491,8 @@ Public Class EbookScannerForm
 
         chkScanAllDrives = New CheckBox() With {
             .Text = "Scan all local drives (skip Windows/System)",
-            .Location = New Point(12, 176),
-            .Width = 270,
+            .Location = New Point(12, 255),
+            .Width = 252,
             .Font = New Font("Segoe UI", 8.5F)
         }
         pnlLeft.Controls.Add(chkScanAllDrives)
@@ -2403,36 +2501,36 @@ Public Class EbookScannerForm
         Dim lblFormats As New Label() With {
             .Text = "2. E-BOOK FORMATS",
             .Font = New Font("Segoe UI Semibold", 8.5F, FontStyle.Bold),
-            .Location = New Point(12, 206),
+            .Location = New Point(12, 286),
             .AutoSize = True
         }
         pnlLeft.Controls.Add(lblFormats)
 
-        chkPdf = New CheckBox() With {.Text = "PDF (.pdf)", .Checked = True, .Location = New Point(14, 226), .Width = 90}
-        chkEpub = New CheckBox() With {.Text = "EPUB (.epub)", .Checked = True, .Location = New Point(108, 226), .Width = 105}
-        chkMobi = New CheckBox() With {.Text = "MOBI (.mobi)", .Checked = True, .Location = New Point(14, 250), .Width = 95}
-        chkAzw3 = New CheckBox() With {.Text = "AZW3 (.azw3)", .Checked = True, .Location = New Point(108, 250), .Width = 105}
-        chkDjvu = New CheckBox() With {.Text = "DJVU (.djvu)", .Checked = True, .Location = New Point(214, 226), .Width = 75}
-        pnlLeft.Controls.AddRange(New Control() {chkPdf, chkEpub, chkMobi, chkAzw3, chkDjvu})
+        chkPdf = New CheckBox() With {.Text = "PDF (.pdf)", .Checked = True, .Location = New Point(14, 306), .Width = 84}
+        chkEpub = New CheckBox() With {.Text = "EPUB (.epub)", .Checked = True, .Location = New Point(100, 306), .Width = 94}
+        chkDjvu = New CheckBox() With {.Text = "DJVU (.djvu)", .Checked = True, .Location = New Point(196, 306), .Width = 72}
+        chkMobi = New CheckBox() With {.Text = "MOBI (.mobi)", .Checked = True, .Location = New Point(14, 330), .Width = 84}
+        chkAzw3 = New CheckBox() With {.Text = "AZW3 (.azw3)", .Checked = True, .Location = New Point(100, 330), .Width = 94}
+        pnlLeft.Controls.AddRange(New Control() {chkPdf, chkEpub, chkDjvu, chkMobi, chkAzw3})
 
         ' Smart Filter Rules
         Dim lblFilters As New Label() With {
             .Text = "3. SMART NOISE FILTERS",
             .Font = New Font("Segoe UI Semibold", 8.5F, FontStyle.Bold),
-            .Location = New Point(12, 282),
+            .Location = New Point(12, 362),
             .AutoSize = True
         }
         pnlLeft.Controls.Add(lblFilters)
 
         Dim lblMinSize As New Label() With {
             .Text = "Min File Size (KB):",
-            .Location = New Point(12, 306),
+            .Location = New Point(12, 386),
             .AutoSize = True
         }
         pnlLeft.Controls.Add(lblMinSize)
 
         numMinSizeKb = New NumericUpDown() With {
-            .Location = New Point(140, 303),
+            .Location = New Point(140, 383),
             .Width = 100,
             .Minimum = 0,
             .Maximum = 500000,
@@ -2443,15 +2541,15 @@ Public Class EbookScannerForm
 
         Dim lblExclude As New Label() With {
             .Text = "Skip filenames containing (comma-sep):",
-            .Location = New Point(12, 334),
+            .Location = New Point(12, 414),
             .AutoSize = True
         }
         pnlLeft.Controls.Add(lblExclude)
 
         txtExcludeKeywords = New TextBox() With {
             .Text = "invoice, receipt, statement, syllabus, payslip, setup, install, manual_driver",
-            .Location = New Point(12, 354),
-            .Width = 268
+            .Location = New Point(12, 434),
+            .Width = 252
         }
         pnlLeft.Controls.Add(txtExcludeKeywords)
 
@@ -2459,37 +2557,37 @@ Public Class EbookScannerForm
         Dim lblTarget As New Label() With {
             .Text = "4. LIBRARY & FILE HANDLING",
             .Font = New Font("Segoe UI Semibold", 8.5F, FontStyle.Bold),
-            .Location = New Point(12, 390),
+            .Location = New Point(12, 470),
             .AutoSize = True
         }
         pnlLeft.Controls.Add(lblTarget)
 
         Dim lblTargetLib As New Label() With {
             .Text = "Import into Library:",
-            .Location = New Point(12, 412),
+            .Location = New Point(12, 492),
             .AutoSize = True
         }
         pnlLeft.Controls.Add(lblTargetLib)
 
         cmbTargetLibrary = New ComboBox() With {
-            .Location = New Point(12, 432),
-            .Width = 268,
+            .Location = New Point(12, 512),
+            .Width = 252,
             .DropDownStyle = ComboBoxStyle.DropDown
         }
         pnlLeft.Controls.Add(cmbTargetLibrary)
 
         chkConsolidateFiles = New CheckBox() With {
             .Text = "Consolidate files into central eBooks folder",
-            .Location = New Point(12, 464),
-            .Width = 270,
+            .Location = New Point(12, 544),
+            .Width = 252,
             .Checked = False
         }
         AddHandler chkConsolidateFiles.CheckedChanged, Sub() cmbConsolidateMode.Enabled = chkConsolidateFiles.Checked
         pnlLeft.Controls.Add(chkConsolidateFiles)
 
         cmbConsolidateMode = New ComboBox() With {
-            .Location = New Point(12, 488),
-            .Width = 268,
+            .Location = New Point(12, 568),
+            .Width = 252,
             .DropDownStyle = ComboBoxStyle.DropDownList,
             .Enabled = False
         }
@@ -2499,15 +2597,15 @@ Public Class EbookScannerForm
 
         chkSyncSupabase = New CheckBox() With {
             .Text = "Sync imported records to Supabase Cloud",
-            .Location = New Point(12, 522),
-            .Width = 270,
+            .Location = New Point(12, 602),
+            .Width = 252,
             .Checked = True
         }
         pnlLeft.Controls.Add(chkSyncSupabase)
 
         pbScan = New ProgressBar() With {
-            .Location = New Point(12, 555),
-            .Width = 268,
+            .Location = New Point(12, 634),
+            .Width = 252,
             .Height = 18,
             .Style = ProgressBarStyle.Continuous
         }
@@ -2689,7 +2787,7 @@ Public Class EbookScannerForm
         Dim savedFolders As String = Program.GetSetting("ScannerFolders", "")
         If Not String.IsNullOrEmpty(savedFolders) Then
             For Each f In savedFolders.Split("|"c)
-                If Not String.IsNullOrEmpty(f.Trim()) AndAlso Directory.Exists(f.Trim()) Then
+                If Not String.IsNullOrEmpty(f.Trim()) Then
                     lstFolders.Items.Add(f.Trim())
                 End If
             Next
@@ -2792,18 +2890,63 @@ Public Class EbookScannerForm
     End Sub
 
     Private Sub btnStartScan_Click(sender As Object, e As EventArgs)
+        If _isScanning Then
+            _pauseRequested = True
+            btnStartScan.Enabled = False
+            lblScanSummary.Text = "Pausing scan and saving checkpoint..."
+            Return
+        End If
+        ExecuteScanWorkflow(False)
+    End Sub
+
+    Private Sub btnResumeScan_Click(sender As Object, e As EventArgs)
+        If _isScanning Then Return
+        If _pendingDirs.Count = 0 AndAlso _pendingFiles.Count = 0 Then
+            MessageBox.Show("There are no pending folders or files queued to resume.", "Nothing to Resume", MessageBoxButtons.OK, MessageBoxIcon.Information)
+            UpdateResumeButtonState()
+            Return
+        End If
+
+        Dim distinctRoots As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+        For Each kv In _pendingDirs
+            If Not String.IsNullOrEmpty(kv.Key) Then distinctRoots.Add(kv.Key)
+        Next
+        For Each kv In _pendingFiles
+            If Not String.IsNullOrEmpty(kv.Key) Then distinctRoots.Add(kv.Key)
+        Next
+
+        Dim onlineCount As Integer = 0
+        Dim offlineList As New List(Of String)()
+        For Each rt In distinctRoots
+            If IsLocationOnline(rt) Then
+                onlineCount += 1
+            Else
+                offlineList.Add(rt)
+            End If
+        Next
+
+        If onlineCount = 0 Then
+            MessageBox.Show("All remaining queued search locations are still offline:" & vbCrLf & vbCrLf &
+                            String.Join(vbCrLf, offlineList.ToArray()) & vbCrLf & vbCrLf &
+                            "Please reconnect the drive / network share and try Resume again.",
+                            "Locations Still Offline", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+            Return
+        End If
+
+        ExecuteScanWorkflow(True)
+    End Sub
+
+    Private Function GetSelectedAllowedExtensions() As HashSet(Of String)
         Dim allowedExts As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
         If chkPdf.Checked Then allowedExts.Add(".pdf")
         If chkEpub.Checked Then allowedExts.Add(".epub")
         If chkMobi.Checked Then allowedExts.Add(".mobi")
         If chkAzw3.Checked Then allowedExts.Add(".azw3")
         If chkDjvu.Checked Then allowedExts.Add(".djvu")
+        Return allowedExts
+    End Function
 
-        If allowedExts.Count = 0 Then
-            MessageBox.Show("Please check at least one eBook format (.pdf, .epub, etc.) to scan.", "Format Required", MessageBoxButtons.OK, MessageBoxIcon.Warning)
-            Return
-        End If
-
+    Private Function GetConfiguredRootsList() As List(Of String)
         Dim roots As New List(Of String)()
         If chkScanAllDrives.Checked Then
             For Each drv As DriveInfo In DriveInfo.GetDrives()
@@ -2813,59 +2956,708 @@ Public Class EbookScannerForm
             Next
         Else
             For Each item In lstFolders.Items
-                If Directory.Exists(item.ToString()) Then roots.Add(item.ToString())
+                Dim s As String = item.ToString().Trim()
+                If Not String.IsNullOrEmpty(s) Then roots.Add(s)
             Next
         End If
+        Return roots
+    End Function
 
-        If roots.Count = 0 Then
+    Private Function GetExcludeKeywordsList() As List(Of String)
+        Dim excludeWords As New List(Of String)()
+        For Each w In txtExcludeKeywords.Text.Split(","c)
+            If Not String.IsNullOrEmpty(w.Trim()) Then excludeWords.Add(w.Trim().ToLower())
+        Next
+        Return excludeWords
+    End Function
+
+    Private Sub UpdateResumeButtonState()
+        Dim pendingTotal As Integer = _pendingDirs.Count + _pendingFiles.Count
+        If pendingTotal > 0 Then
+            btnResumeScan.Enabled = True
+            btnResumeScan.Text = String.Format("▶ Resume ({0})", pendingTotal)
+        Else
+            btnResumeScan.Enabled = False
+            btnResumeScan.Text = "▶ Resume Scan"
+        End If
+    End Sub
+
+    Private Sub PersistAutoCheckpoint(offlineRoots As List(Of String))
+        Try
+            Dim offlineStr As String = If(offlineRoots IsNot Nothing AndAlso offlineRoots.Count > 0, String.Join("|", offlineRoots.ToArray()), "")
+            SaveSessionToXml(
+                GetAutoCheckpointPath(),
+                "[⚡ Last Auto-Checkpoint]",
+                _currentSessionStatus,
+                GetConfiguredRootsList(),
+                chkScanAllDrives.Checked,
+                GetSelectedAllowedExtensions(),
+                CLng(numMinSizeKb.Value),
+                txtExcludeKeywords.Text,
+                cmbTargetLibrary.Text.Trim(),
+                dtPreview,
+                _pendingDirs,
+                _pendingFiles,
+                _completedDirs,
+                offlineStr)
+            RefreshSavedSearchesDropdown()
+        Catch
+        End Try
+    End Sub
+
+    Private Sub ExecuteScanWorkflow(isResume As Boolean)
+        Dim allowedExts = GetSelectedAllowedExtensions()
+        If allowedExts.Count = 0 Then
+            MessageBox.Show("Please check at least one eBook format (.pdf, .epub, etc.) to scan.", "Format Required", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+            Return
+        End If
+
+        Dim roots = GetConfiguredRootsList()
+        If Not isResume AndAlso roots.Count = 0 Then
             MessageBox.Show("Please add at least one folder to scan or check 'Scan all local drives'.", "No Folders Selected", MessageBoxButtons.OK, MessageBoxIcon.Warning)
             Return
         End If
 
         Dim minBytes As Long = CLng(numMinSizeKb.Value) * 1024L
-        Dim rawExcludes As String() = txtExcludeKeywords.Text.Split(","c)
-        Dim excludeWords As New List(Of String)()
-        For Each w In rawExcludes
-            If Not String.IsNullOrEmpty(w.Trim()) Then excludeWords.Add(w.Trim().ToLower())
-        Next
+        Dim excludeWords = GetExcludeKeywordsList()
 
+        _isScanning = True
+        _pauseRequested = False
+        _currentSessionStatus = "Scanning"
         Me.Cursor = Cursors.WaitCursor
-        btnStartScan.Enabled = False
-        dtPreview.Rows.Clear()
+        btnStartScan.Text = "⏸ Pause Scan"
+        btnStartScan.BackColor = Color.FromArgb(217, 119, 6)
+        btnResumeScan.Enabled = False
+        btnVerifyExistingLinks.Enabled = False
+        btnAiEnrichSelected.Enabled = False
+
+        If Not isResume Then
+            dtPreview.Rows.Clear()
+            _pendingDirs.Clear()
+            _pendingFiles.Clear()
+            _completedDirs.Clear()
+        End If
+
         pbScan.Style = ProgressBarStyle.Marquee
-        lblScanSummary.Text = "Scanning directories for eBooks..."
+        lblScanSummary.Text = If(isResume, "Resuming scan from saved checkpoint...", "Scanning directories for eBooks...")
         Application.DoEvents()
-
-        Dim discoveredFiles As New List(Of String)()
-        Dim seenFiles As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
-
-        For Each root In roots
-            CollectEbookFilesSafe(root, allowedExts, minBytes, excludeWords, discoveredFiles, seenFiles)
-        Next
 
         Dim byPath As Dictionary(Of String, Integer) = Nothing
         Dim byHash As Dictionary(Of String, Integer) = Nothing
         LoadExistingLibraryIndex(byPath, byHash)
 
+        Dim offlineRootsOut As New List(Of String)()
+
+        RunResumableDirectoryAndFileScan(
+            roots, allowedExts, minBytes, excludeWords, dtPreview,
+            _pendingDirs, _pendingFiles, _completedDirs, offlineRootsOut,
+            byPath, byHash, isResume, _pauseRequested,
+            Sub(phaseText As String, curVal As Integer, maxVal As Integer)
+                If maxVal > 0 Then
+                    pbScan.Style = ProgressBarStyle.Continuous
+                    pbScan.Minimum = 0
+                    pbScan.Maximum = maxVal
+                    pbScan.Value = Math.Min(curVal, maxVal)
+                Else
+                    pbScan.Style = ProgressBarStyle.Marquee
+                End If
+                lblScanSummary.Text = phaseText
+                Application.DoEvents()
+            End Sub,
+            Sub()
+                _currentSessionStatus = If(offlineRootsOut.Count > 0, "Offline Stopped", If(_pauseRequested, "Paused", "Scanning"))
+                PersistAutoCheckpoint(offlineRootsOut)
+            End Sub)
+
         pbScan.Style = ProgressBarStyle.Continuous
         pbScan.Minimum = 0
-        pbScan.Maximum = Math.Max(1, discoveredFiles.Count)
-        pbScan.Value = 0
+        pbScan.Maximum = Math.Max(1, dtPreview.Rows.Count)
+        pbScan.Value = pbScan.Maximum
 
-        Dim newCount As Integer = 0
-        Dim movedCount As Integer = 0
-        Dim linkedCount As Integer = 0
+        If offlineRootsOut.Count > 0 Then
+            _currentSessionStatus = "Offline Stopped"
+        ElseIf _pauseRequested Then
+            _currentSessionStatus = "Paused"
+        ElseIf _pendingDirs.Count > 0 OrElse _pendingFiles.Count > 0 Then
+            _currentSessionStatus = "Paused"
+        Else
+            _currentSessionStatus = "Completed"
+        End If
 
-        For i As Integer = 0 To discoveredFiles.Count - 1
-            Dim fp As String = discoveredFiles(i)
-            pbScan.Value = i + 1
-            If i Mod 10 = 0 Then
-                lblScanSummary.Text = String.Format("Analyzing metadata & hash ({0}/{1}): {2}", i + 1, discoveredFiles.Count, Path.GetFileName(fp))
-                Application.DoEvents()
+        PersistAutoCheckpoint(offlineRootsOut)
+
+        _isScanning = False
+        _pauseRequested = False
+        btnStartScan.Enabled = True
+        btnStartScan.Text = "🚀 Scan PC"
+        btnStartScan.BackColor = Color.FromArgb(37, 99, 235)
+        btnVerifyExistingLinks.Enabled = True
+        btnAiEnrichSelected.Enabled = True
+        Me.Cursor = Cursors.Default
+        UpdateResumeButtonState()
+
+        Dim pendingTotal As Integer = _pendingDirs.Count + _pendingFiles.Count
+        If offlineRootsOut.Count > 0 Then
+            lblScanSummary.Text = String.Format("⚠️ Offline at {0} — {1} eBooks kept, {2} queued. Reconnect & click '▶ Resume'.",
+                                                offlineRootsOut(0), dtPreview.Rows.Count, pendingTotal)
+            MessageBox.Show(String.Format(
+                "One or more scan locations went offline before finishing:" & vbCrLf &
+                "• Offline location(s): {0}" & vbCrLf &
+                "• eBooks kept in preview: {1}" & vbCrLf &
+                "• Remaining queued folders/files: {2}" & vbCrLf & vbCrLf &
+                "Checkpoint auto-saved! Reconnect the drive/folder and click '▶ Resume' to continue from the exact point of stop.",
+                String.Join(", ", offlineRootsOut.ToArray()), dtPreview.Rows.Count, pendingTotal),
+                "Scan Stopped — Location Offline", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+        ElseIf _currentSessionStatus = "Paused" Then
+            lblScanSummary.Text = String.Format("⏸ Scan Paused: {0} eBooks kept, {1} queued. Click '▶ Resume' to continue.", dtPreview.Rows.Count, pendingTotal)
+        Else
+            lblScanSummary.Text = String.Format("Scan Complete: {0} eBooks found ({1} Folders scanned).", dtPreview.Rows.Count, _completedDirs.Count)
+        End If
+    End Sub
+
+    Private Sub RefreshSavedSearchesDropdown()
+        If cmbSavedSearches Is Nothing Then Return
+        Dim prevSelected As String = If(cmbSavedSearches.SelectedItem IsNot Nothing, cmbSavedSearches.SelectedItem.ToString(), "")
+        cmbSavedSearches.Items.Clear()
+        Try
+            Dim dirPath As String = GetSavedSearchesDir()
+            Dim autoPath As String = GetAutoCheckpointPath()
+            If File.Exists(autoPath) Then
+                cmbSavedSearches.Items.Add("[⚡ Last Auto-Checkpoint]")
+            End If
+            Dim files As String() = Directory.GetFiles(dirPath, "*.search.xml")
+            Array.Sort(files, StringComparer.OrdinalIgnoreCase)
+            For Each f In files
+                Dim nameOnly As String = Path.GetFileName(f)
+                nameOnly = nameOnly.Substring(0, nameOnly.Length - ".search.xml".Length)
+                cmbSavedSearches.Items.Add(nameOnly)
+            Next
+            If Not String.IsNullOrEmpty(prevSelected) AndAlso cmbSavedSearches.Items.Contains(prevSelected) Then
+                cmbSavedSearches.SelectedItem = prevSelected
+            ElseIf cmbSavedSearches.Items.Count > 0 Then
+                cmbSavedSearches.SelectedIndex = 0
+            End If
+        Catch
+        End Try
+    End Sub
+
+    Private Sub TryAutoLoadCheckpointIndicator()
+        Try
+            Dim autoPath As String = GetAutoCheckpointPath()
+            If Not File.Exists(autoPath) Then
+                UpdateResumeButtonState()
+                Return
+            End If
+            Dim pDirs As New List(Of KeyValuePair(Of String, String))()
+            Dim pFiles As New List(Of KeyValuePair(Of String, String))()
+            Dim cDirs As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+            Dim meta = LoadSessionFromXml(autoPath, dtPreview, pDirs, pFiles, cDirs)
+            If pDirs.Count > 0 OrElse pFiles.Count > 0 Then
+                ApplyLoadedSessionToUi(meta, pDirs, pFiles, cDirs)
+                lblScanSummary.Text = String.Format("⚡ Unfinished scan restored ({0} eBooks, {1} queued) — click '▶ Resume' when offline locations are ready.",
+                                                    dtPreview.Rows.Count, pDirs.Count + pFiles.Count)
+            Else
+                dtPreview.Rows.Clear()
+                UpdateResumeButtonState()
+            End If
+        Catch
+            UpdateResumeButtonState()
+        End Try
+    End Sub
+
+    Private Sub ApplyLoadedSessionToUi(meta As Dictionary(Of String, String),
+                                       pDirs As List(Of KeyValuePair(Of String, String)),
+                                       pFiles As List(Of KeyValuePair(Of String, String)),
+                                       cDirs As HashSet(Of String))
+        _pendingDirs = pDirs
+        _pendingFiles = pFiles
+        _completedDirs = cDirs
+        _currentSessionStatus = If(meta.ContainsKey("SessionStatus"), meta("SessionStatus"), "Loaded")
+
+        If meta.ContainsKey("RootsPipe") Then
+            lstFolders.Items.Clear()
+            For Each r In meta("RootsPipe").Split("|"c)
+                If Not String.IsNullOrEmpty(r.Trim()) Then lstFolders.Items.Add(r.Trim())
+            Next
+        End If
+        If meta.ContainsKey("ScanAllDrives") Then
+            chkScanAllDrives.Checked = meta("ScanAllDrives").Equals("True", StringComparison.OrdinalIgnoreCase)
+        End If
+        If meta.ContainsKey("FormatsPipe") Then
+            Dim fmts As New HashSet(Of String)(meta("FormatsPipe").Split("|"c), StringComparer.OrdinalIgnoreCase)
+            chkPdf.Checked = fmts.Contains(".pdf")
+            chkEpub.Checked = fmts.Contains(".epub")
+            chkMobi.Checked = fmts.Contains(".mobi")
+            chkAzw3.Checked = fmts.Contains(".azw3")
+            chkDjvu.Checked = fmts.Contains(".djvu")
+        End If
+        If meta.ContainsKey("MinSizeKb") Then
+            Dim mVal As Decimal = 150
+            If Decimal.TryParse(meta("MinSizeKb"), mVal) Then
+                numMinSizeKb.Value = Math.Max(numMinSizeKb.Minimum, Math.Min(numMinSizeKb.Maximum, mVal))
+            End If
+        End If
+        If meta.ContainsKey("ExcludeKeywords") Then txtExcludeKeywords.Text = meta("ExcludeKeywords")
+        If meta.ContainsKey("TargetLibrary") AndAlso Not String.IsNullOrEmpty(meta("TargetLibrary")) Then
+            cmbTargetLibrary.Text = meta("TargetLibrary")
+        End If
+        UpdateResumeButtonState()
+    End Sub
+
+    Private Sub btnSaveSearch_Click(sender As Object, e As EventArgs)
+        Dim defaultName As String = String.Format("Search_{0}", DateTime.Now.ToString("yyyyMMdd_HHmm"))
+        Dim searchName As String = Interaction.InputBox("Enter a name for this Saved Search (including current results & any pending offline resume queue):", "Save eBook Search", defaultName)
+        If String.IsNullOrEmpty(searchName) OrElse String.IsNullOrEmpty(searchName.Trim()) Then Return
+
+        Dim cleanName As String = searchName.Trim()
+        For Each badCh As Char In Path.GetInvalidFileNameChars()
+            cleanName = cleanName.Replace(badCh, "_"c)
+        Next
+        If String.IsNullOrEmpty(cleanName) Then Return
+
+        Try
+            dgvPreview.EndEdit()
+            Dim outPath As String = Path.Combine(GetSavedSearchesDir(), cleanName & ".search.xml")
+            SaveSessionToXml(
+                outPath,
+                cleanName,
+                _currentSessionStatus,
+                GetConfiguredRootsList(),
+                chkScanAllDrives.Checked,
+                GetSelectedAllowedExtensions(),
+                CLng(numMinSizeKb.Value),
+                txtExcludeKeywords.Text,
+                cmbTargetLibrary.Text.Trim(),
+                dtPreview,
+                _pendingDirs,
+                _pendingFiles,
+                _completedDirs,
+                "")
+            RefreshSavedSearchesDropdown()
+            If cmbSavedSearches.Items.Contains(cleanName) Then cmbSavedSearches.SelectedItem = cleanName
+            lblScanSummary.Text = String.Format("💾 Saved search '{0}' ({1} eBooks, {2} pending resume).", cleanName, dtPreview.Rows.Count, _pendingDirs.Count + _pendingFiles.Count)
+        Catch ex As Exception
+            MessageBox.Show("Failed to save search: " & ex.Message, "Save Error", MessageBoxButtons.OK, MessageBoxIcon.Error)
+        End Try
+    End Sub
+
+    Private Sub btnLoadSearch_Click(sender As Object, e As EventArgs)
+        If cmbSavedSearches.SelectedItem Is Nothing Then
+            MessageBox.Show("Please select a saved search or checkpoint from the dropdown first.", "No Selection", MessageBoxButtons.OK, MessageBoxIcon.Information)
+            Return
+        End If
+
+        Dim sel As String = cmbSavedSearches.SelectedItem.ToString()
+        Dim targetFile As String = If(sel = "[⚡ Last Auto-Checkpoint]", GetAutoCheckpointPath(), Path.Combine(GetSavedSearchesDir(), sel & ".search.xml"))
+        If Not File.Exists(targetFile) Then
+            MessageBox.Show("Saved search file no longer exists on disk.", "File Missing", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+            RefreshSavedSearchesDropdown()
+            Return
+        End If
+
+        Try
+            Dim pDirs As New List(Of KeyValuePair(Of String, String))()
+            Dim pFiles As New List(Of KeyValuePair(Of String, String))()
+            Dim cDirs As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+            Dim meta = LoadSessionFromXml(targetFile, dtPreview, pDirs, pFiles, cDirs)
+            ApplyLoadedSessionToUi(meta, pDirs, pFiles, cDirs)
+            Dim pendingTotal As Integer = _pendingDirs.Count + _pendingFiles.Count
+            lblScanSummary.Text = String.Format("📂 Loaded '{0}': {1} eBooks ({2} queued for Resume).", sel, dtPreview.Rows.Count, pendingTotal)
+        Catch ex As Exception
+            MessageBox.Show("Failed to load saved search: " & ex.Message, "Load Error", MessageBoxButtons.OK, MessageBoxIcon.Error)
+        End Try
+    End Sub
+
+    Private Sub btnDeleteSearch_Click(sender As Object, e As EventArgs)
+        If cmbSavedSearches.SelectedItem Is Nothing Then Return
+        Dim sel As String = cmbSavedSearches.SelectedItem.ToString()
+        Dim targetFile As String = If(sel = "[⚡ Last Auto-Checkpoint]", GetAutoCheckpointPath(), Path.Combine(GetSavedSearchesDir(), sel & ".search.xml"))
+        If MessageBox.Show(String.Format("Delete saved search '{0}'?", sel), "Confirm Delete", MessageBoxButtons.YesNo, MessageBoxIcon.Question) <> DialogResult.Yes Then
+            Return
+        End If
+        Try
+            If File.Exists(targetFile) Then File.Delete(targetFile)
+            RefreshSavedSearchesDropdown()
+            lblScanSummary.Text = String.Format("🗑 Deleted '{0}'.", sel)
+        Catch ex As Exception
+            MessageBox.Show("Could not delete saved search: " & ex.Message, "Delete Error", MessageBoxButtons.OK, MessageBoxIcon.Error)
+        End Try
+    End Sub
+
+    Public Shared Function GetSavedSearchesDir() As String
+        Dim dirPath As String = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "SavedSearches")
+        If Not Directory.Exists(dirPath) Then Directory.CreateDirectory(dirPath)
+        Return dirPath
+    End Function
+
+    Public Shared Function GetAutoCheckpointPath() As String
+        Return Path.Combine(GetSavedSearchesDir(), "_AutoCheckpoint.xml")
+    End Function
+
+    Public Shared Function IsLocationOnline(pathOrRoot As String) As Boolean
+        Try
+            If String.IsNullOrEmpty(pathOrRoot) Then Return False
+            Dim p As String = pathOrRoot.Trim()
+            If Not p.StartsWith("\\") Then
+                Dim root As String = Path.GetPathRoot(p)
+                If Not String.IsNullOrEmpty(root) AndAlso root.Length >= 2 AndAlso root(1) = ":"c Then
+                    Dim drv As New DriveInfo(root)
+                    If Not drv.IsReady Then Return False
+                End If
+            End If
+            Return Directory.Exists(p)
+        Catch
+            Return False
+        End Try
+    End Function
+
+    Public Shared Sub SaveSessionToXml(xmlPath As String,
+                                        searchName As String,
+                                        sessionStatus As String,
+                                        roots As List(Of String),
+                                        scanAllDrives As Boolean,
+                                        allowedExts As HashSet(Of String),
+                                        minSizeKb As Long,
+                                        excludeKeywords As String,
+                                        targetLibrary As String,
+                                        dtSource As DataTable,
+                                        pendingDirs As List(Of KeyValuePair(Of String, String)),
+                                        pendingFiles As List(Of KeyValuePair(Of String, String)),
+                                        completedDirs As HashSet(Of String),
+                                        offlineLocations As String)
+        Dim parentDir As String = Path.GetDirectoryName(xmlPath)
+        If Not String.IsNullOrEmpty(parentDir) AndAlso Not Directory.Exists(parentDir) Then
+            Directory.CreateDirectory(parentDir)
+        End If
+
+        Dim ds As New DataSet("EbookSearchSession")
+
+        Dim dtMeta As New DataTable("Meta")
+        dtMeta.Columns.Add("SearchName", GetType(String))
+        dtMeta.Columns.Add("SavedAt", GetType(String))
+        dtMeta.Columns.Add("SessionStatus", GetType(String))
+        dtMeta.Columns.Add("RootsPipe", GetType(String))
+        dtMeta.Columns.Add("ScanAllDrives", GetType(String))
+        dtMeta.Columns.Add("FormatsPipe", GetType(String))
+        dtMeta.Columns.Add("MinSizeKb", GetType(String))
+        dtMeta.Columns.Add("ExcludeKeywords", GetType(String))
+        dtMeta.Columns.Add("TargetLibrary", GetType(String))
+        dtMeta.Columns.Add("OfflineLocations", GetType(String))
+
+        Dim extArr(allowedExts.Count - 1) As String
+        allowedExts.CopyTo(extArr)
+        dtMeta.Rows.Add(
+            searchName,
+            DateTime.Now.ToString("o"),
+            sessionStatus,
+            If(roots IsNot Nothing, String.Join("|", roots.ToArray()), ""),
+            If(scanAllDrives, "True", "False"),
+            String.Join("|", extArr),
+            minSizeKb.ToString(),
+            excludeKeywords,
+            targetLibrary,
+            offlineLocations)
+        ds.Tables.Add(dtMeta)
+
+        Dim dtPrevCopy As DataTable = dtSource.Copy()
+        dtPrevCopy.TableName = "Preview"
+        ds.Tables.Add(dtPrevCopy)
+
+        Dim dtPendingDirs As New DataTable("PendingDirs")
+        dtPendingDirs.Columns.Add("ScanRoot", GetType(String))
+        dtPendingDirs.Columns.Add("DirPath", GetType(String))
+        For Each kv In pendingDirs
+            dtPendingDirs.Rows.Add(kv.Key, kv.Value)
+        Next
+        ds.Tables.Add(dtPendingDirs)
+
+        Dim dtPendingFiles As New DataTable("PendingFiles")
+        dtPendingFiles.Columns.Add("ScanRoot", GetType(String))
+        dtPendingFiles.Columns.Add("FilePath", GetType(String))
+        For Each kv In pendingFiles
+            dtPendingFiles.Rows.Add(kv.Key, kv.Value)
+        Next
+        ds.Tables.Add(dtPendingFiles)
+
+        Dim dtCompletedDirs As New DataTable("CompletedDirs")
+        dtCompletedDirs.Columns.Add("DirPath", GetType(String))
+        For Each d In completedDirs
+            dtCompletedDirs.Rows.Add(d)
+        Next
+        ds.Tables.Add(dtCompletedDirs)
+
+        Dim tmpPath As String = xmlPath & ".tmp"
+        ds.WriteXml(tmpPath, XmlWriteMode.WriteSchema)
+        File.Copy(tmpPath, xmlPath, True)
+        If File.Exists(tmpPath) Then File.Delete(tmpPath)
+    End Sub
+
+    Public Shared Function LoadSessionFromXml(xmlPath As String,
+                                              dtTarget As DataTable,
+                                              pendingDirsOut As List(Of KeyValuePair(Of String, String)),
+                                              pendingFilesOut As List(Of KeyValuePair(Of String, String)),
+                                              completedDirsOut As HashSet(Of String)) As Dictionary(Of String, String)
+        Dim meta As New Dictionary(Of String, String)(StringComparer.OrdinalIgnoreCase)
+        Dim ds As New DataSet()
+        ds.ReadXml(xmlPath, XmlReadMode.ReadSchema)
+
+        If ds.Tables.Contains("Meta") AndAlso ds.Tables("Meta").Rows.Count > 0 Then
+            Dim mRow As DataRow = ds.Tables("Meta").Rows(0)
+            For Each col As DataColumn In ds.Tables("Meta").Columns
+                meta(col.ColumnName) = If(mRow.IsNull(col), "", mRow(col).ToString())
+            Next
+        End If
+
+        dtTarget.Rows.Clear()
+        If ds.Tables.Contains("Preview") Then
+            Dim srcPrev As DataTable = ds.Tables("Preview")
+            For Each sRow As DataRow In srcPrev.Rows
+                Dim nRow As DataRow = dtTarget.NewRow()
+                For Each col As DataColumn In dtTarget.Columns
+                    If srcPrev.Columns.Contains(col.ColumnName) AndAlso Not sRow.IsNull(col.ColumnName) Then
+                        If col.DataType Is GetType(Double) Then
+                            nRow(col.ColumnName) = Convert.ToDouble(sRow(col.ColumnName))
+                        ElseIf col.DataType Is GetType(Long) Then
+                            nRow(col.ColumnName) = Convert.ToInt64(sRow(col.ColumnName))
+                        ElseIf col.DataType Is GetType(Integer) Then
+                            nRow(col.ColumnName) = Convert.ToInt32(sRow(col.ColumnName))
+                        ElseIf col.DataType Is GetType(Boolean) Then
+                            nRow(col.ColumnName) = Convert.ToBoolean(sRow(col.ColumnName))
+                        Else
+                            nRow(col.ColumnName) = sRow(col.ColumnName).ToString()
+                        End If
+                    End If
+                Next
+                dtTarget.Rows.Add(nRow)
+            Next
+        End If
+
+        pendingDirsOut.Clear()
+        If ds.Tables.Contains("PendingDirs") Then
+            For Each r As DataRow In ds.Tables("PendingDirs").Rows
+                pendingDirsOut.Add(New KeyValuePair(Of String, String)(r("ScanRoot").ToString(), r("DirPath").ToString()))
+            Next
+        End If
+
+        pendingFilesOut.Clear()
+        If ds.Tables.Contains("PendingFiles") Then
+            For Each r As DataRow In ds.Tables("PendingFiles").Rows
+                pendingFilesOut.Add(New KeyValuePair(Of String, String)(r("ScanRoot").ToString(), r("FilePath").ToString()))
+            Next
+        End If
+
+        completedDirsOut.Clear()
+        If ds.Tables.Contains("CompletedDirs") Then
+            For Each r As DataRow In ds.Tables("CompletedDirs").Rows
+                completedDirsOut.Add(r("DirPath").ToString())
+            Next
+        End If
+
+        Return meta
+    End Function
+
+    Public Shared Sub RunResumableDirectoryAndFileScan(
+        roots As List(Of String),
+        allowedExts As HashSet(Of String),
+        minBytes As Long,
+        excludeWords As List(Of String),
+        dtTarget As DataTable,
+        pendingDirs As List(Of KeyValuePair(Of String, String)),
+        pendingFiles As List(Of KeyValuePair(Of String, String)),
+        completedDirs As HashSet(Of String),
+        offlineRootsOut As List(Of String),
+        byPath As Dictionary(Of String, Integer),
+        byHash As Dictionary(Of String, Integer),
+        isResume As Boolean,
+        ByRef pauseRequested As Boolean,
+        progressCallback As Action(Of String, Integer, Integer),
+        autoCheckpointCallback As Action)
+
+        Dim skipDirs As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase) From {
+            "windows", "program files", "program files (x86)", "programdata", "$recycle.bin",
+            "system volume information", "appdata", "node_modules", ".git", ".vs", "obj", "bin", "recovery"
+        }
+
+        Dim seenFiles As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+        For Each existingRow As DataRow In dtTarget.Rows
+            If Not existingRow.IsNull("FilePath") Then
+                Dim efp As String = existingRow("FilePath").ToString().Trim()
+                If Not String.IsNullOrEmpty(efp) Then seenFiles.Add(efp)
+            End If
+        Next
+        For Each kv In pendingFiles
+            If Not String.IsNullOrEmpty(kv.Value) Then seenFiles.Add(kv.Value)
+        Next
+
+        Dim offlineRootsSet As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+        Dim recordOfflineRoot = Sub(rt As String)
+                                    If Not String.IsNullOrEmpty(rt) AndAlso Not offlineRootsSet.Contains(rt) Then
+                                        offlineRootsSet.Add(rt)
+                                        offlineRootsOut.Add(rt)
+                                    End If
+                                End Sub
+
+        Dim workStack As New Stack(Of KeyValuePair(Of String, String))()
+        Dim deferredDirs As New List(Of KeyValuePair(Of String, String))()
+
+        If Not isResume Then
+            For Each rt In roots
+                If IsLocationOnline(rt) Then
+                    workStack.Push(New KeyValuePair(Of String, String)(rt, rt))
+                Else
+                    recordOfflineRoot(rt)
+                    deferredDirs.Add(New KeyValuePair(Of String, String)(rt, rt))
+                End If
+            Next
+        Else
+            ' Push in reverse so stack pops original order
+            For idx As Integer = pendingDirs.Count - 1 To 0 Step -1
+                Dim kv = pendingDirs(idx)
+                If IsLocationOnline(kv.Key) Then
+                    workStack.Push(kv)
+                Else
+                    recordOfflineRoot(kv.Key)
+                    deferredDirs.Add(kv)
+                End If
+            Next
+            pendingDirs.Clear()
+        End If
+
+        Dim filesToAnalyze As New List(Of KeyValuePair(Of String, String))()
+        Dim dirCounter As Integer = 0
+
+        ' Phase A: Offline-aware & pausable directory traversal
+        While workStack.Count > 0
+            If pauseRequested Then
+                While workStack.Count > 0
+                    deferredDirs.Add(workStack.Pop())
+                End While
+                Exit While
+            End If
+
+            Dim item = workStack.Pop()
+            Dim scanRoot As String = item.Key
+            Dim currentDir As String = item.Value
+
+            If completedDirs.Contains(currentDir) Then Continue While
+            If offlineRootsSet.Contains(scanRoot) OrElse Not IsLocationOnline(scanRoot) Then
+                recordOfflineRoot(scanRoot)
+                deferredDirs.Add(item)
+                Continue While
+            End If
+
+            dirCounter += 1
+            If dirCounter Mod 30 = 0 Then
+                If progressCallback IsNot Nothing Then
+                    progressCallback.Invoke(String.Format("Scanning folders ({0} scanned, {1} queued)...", completedDirs.Count, workStack.Count + deferredDirs.Count), 0, 0)
+                End If
+                If autoCheckpointCallback IsNot Nothing Then
+                    pendingDirs.Clear()
+                    pendingDirs.AddRange(deferredDirs)
+                    pendingDirs.AddRange(workStack.ToArray())
+                    autoCheckpointCallback.Invoke()
+                End If
+            End If
+
+            Try
+                Dim dirFiles As String() = Directory.GetFiles(currentDir)
+                For Each f In dirFiles
+                    If seenFiles.Contains(f) Then Continue For
+                    Dim ext As String = Path.GetExtension(f)
+                    If String.IsNullOrEmpty(ext) OrElse Not allowedExts.Contains(ext) Then Continue For
+
+                    Dim fNameLower As String = Path.GetFileNameWithoutExtension(f).ToLower()
+                    Dim excluded As Boolean = False
+                    For Each kw In excludeWords
+                        If fNameLower.Contains(kw) Then
+                            excluded = True
+                            Exit For
+                        End If
+                    Next
+                    If excluded Then Continue For
+
+                    Dim fi As New FileInfo(f)
+                    If fi.Length < minBytes Then Continue For
+
+                    seenFiles.Add(f)
+                    filesToAnalyze.Add(New KeyValuePair(Of String, String)(scanRoot, f))
+                Next
+
+                Dim subDirs As String() = Directory.GetDirectories(currentDir)
+                For Each subDir In subDirs
+                    Dim dName As String = Path.GetFileName(subDir)
+                    If String.IsNullOrEmpty(dName) OrElse dName.StartsWith(".") OrElse dName.StartsWith("$") Then Continue For
+                    If skipDirs.Contains(dName) Then Continue For
+                    workStack.Push(New KeyValuePair(Of String, String)(scanRoot, subDir))
+                Next
+
+                completedDirs.Add(currentDir)
+            Catch uae As UnauthorizedAccessException
+                ' Normal protected system directory - do not treat as offline
+            Catch ioEx As Exception
+                If Not IsLocationOnline(scanRoot) OrElse TypeOf ioEx Is IOException OrElse TypeOf ioEx Is DirectoryNotFoundException Then
+                    deferredDirs.Add(item)
+                    If Not IsLocationOnline(scanRoot) Then recordOfflineRoot(scanRoot)
+                End If
+            End Try
+        End While
+
+        ' Phase B: Offline-aware & pausable file metadata + SHA-256 analysis
+        Dim activeFiles As New List(Of KeyValuePair(Of String, String))()
+        Dim deferredFiles As New List(Of KeyValuePair(Of String, String))()
+
+        For Each kv In pendingFiles
+            If offlineRootsSet.Contains(kv.Key) OrElse Not IsLocationOnline(kv.Key) Then
+                recordOfflineRoot(kv.Key)
+                deferredFiles.Add(kv)
+            Else
+                activeFiles.Add(kv)
+            End If
+        Next
+        pendingFiles.Clear()
+        activeFiles.AddRange(filesToAnalyze)
+
+        For i As Integer = 0 To activeFiles.Count - 1
+            If pauseRequested Then
+                For remIdx As Integer = i To activeFiles.Count - 1
+                    deferredFiles.Add(activeFiles(remIdx))
+                Next
+                Exit For
+            End If
+
+            Dim item = activeFiles(i)
+            Dim scanRoot As String = item.Key
+            Dim fp As String = item.Value
+
+            If offlineRootsSet.Contains(scanRoot) OrElse Not IsLocationOnline(scanRoot) Then
+                recordOfflineRoot(scanRoot)
+                deferredFiles.Add(item)
+                Continue For
+            End If
+
+            If i Mod 15 = 0 Then
+                If progressCallback IsNot Nothing Then
+                    progressCallback.Invoke(String.Format("Analyzing metadata & hash ({0}/{1}): {2}", i + 1, activeFiles.Count, Path.GetFileName(fp)), i + 1, Math.Max(1, activeFiles.Count))
+                End If
+                If autoCheckpointCallback IsNot Nothing Then
+                    pendingDirs.Clear()
+                    pendingDirs.AddRange(deferredDirs)
+                    pendingFiles.Clear()
+                    pendingFiles.AddRange(deferredFiles)
+                    For remIdx As Integer = i To activeFiles.Count - 1
+                        pendingFiles.Add(activeFiles(remIdx))
+                    Next
+                    autoCheckpointCallback.Invoke()
+                End If
             End If
 
             Try
                 Dim fi As New FileInfo(fp)
+                If Not fi.Exists Then
+                    If Not IsLocationOnline(scanRoot) Then Throw New IOException("Scan location went offline")
+                    Continue For
+                End If
+
                 Dim ext As String = fi.Extension.TrimStart("."c).ToUpper()
                 Dim fHash As String = Program.ComputeFastFileHash(fp)
 
@@ -2873,18 +3665,14 @@ Public Class EbookScannerForm
                 Dim shouldImport As Boolean = True
                 Dim existingId As Integer = 0
 
-                If byPath.ContainsKey(fp) Then
+                If byPath IsNot Nothing AndAlso byPath.ContainsKey(fp) Then
                     status = "Already Linked"
                     shouldImport = False
                     existingId = byPath(fp)
-                    linkedCount += 1
-                ElseIf Not String.IsNullOrEmpty(fHash) AndAlso byHash.ContainsKey(fHash) Then
+                ElseIf byHash IsNot Nothing AndAlso Not String.IsNullOrEmpty(fHash) AndAlso byHash.ContainsKey(fHash) Then
                     status = "Moved - Auto-Relink"
                     shouldImport = True
                     existingId = byHash(fHash)
-                    movedCount += 1
-                Else
-                    newCount += 1
                 End If
 
                 Dim title As String = ""
@@ -2894,7 +3682,7 @@ Public Class EbookScannerForm
 
                 ExtractLocalFileMetadata(fp, title, author, category, isbn)
 
-                Dim row As DataRow = dtPreview.NewRow()
+                Dim row As DataRow = dtTarget.NewRow()
                 row("Import") = shouldImport
                 row("Status") = status
                 row("Format") = ext
@@ -2907,15 +3695,19 @@ Public Class EbookScannerForm
                 row("FileHash") = fHash
                 row("FileSizeBytes") = fi.Length
                 row("ExistingBookID") = existingId
-                dtPreview.Rows.Add(row)
-            Catch
+                dtTarget.Rows.Add(row)
+            Catch ex As Exception
+                If Not IsLocationOnline(scanRoot) OrElse TypeOf ex Is IOException Then
+                    deferredFiles.Add(item)
+                    If Not IsLocationOnline(scanRoot) Then recordOfflineRoot(scanRoot)
+                End If
             End Try
         Next
 
-        pbScan.Value = pbScan.Maximum
-        lblScanSummary.Text = String.Format("Scan Complete: {0} eBooks found ({1} New, {2} Moved/Auto-Relinkable, {3} Already Linked).", discoveredFiles.Count, newCount, movedCount, linkedCount)
-        btnStartScan.Enabled = True
-        Me.Cursor = Cursors.Default
+        pendingDirs.Clear()
+        pendingDirs.AddRange(deferredDirs)
+        pendingFiles.Clear()
+        pendingFiles.AddRange(deferredFiles)
     End Sub
 
     ' Safe recursive directory walker that skips Windows, Program Files, AppData, recycle bins, and permission blocks
@@ -2970,7 +3762,7 @@ Public Class EbookScannerForm
     End Sub
 
     ' Hybrid Stage 1: Extract Title, Author, ISBN, and Category from filename, parent folder, and PDF/EPUB header bytes
-    Private Sub ExtractLocalFileMetadata(filePath As String, ByRef title As String, ByRef author As String, ByRef category As String, ByRef isbn As String)
+    Public Shared Sub ExtractLocalFileMetadata(filePath As String, ByRef title As String, ByRef author As String, ByRef category As String, ByRef isbn As String)
         Dim rawName As String = Path.GetFileNameWithoutExtension(filePath)
         Dim cleanName As String = rawName.Replace("_", " ").Replace(".", " ").Trim()
 
@@ -3084,7 +3876,7 @@ Public Class EbookScannerForm
         End If
     End Sub
 
-    Private Function InferCategoryFromFolderAndTitle(filePath As String, title As String) As String
+    Public Shared Function InferCategoryFromFolderAndTitle(filePath As String, title As String) As String
         Dim parentDir As String = ""
         Try
             parentDir = Path.GetFileName(Path.GetDirectoryName(filePath))

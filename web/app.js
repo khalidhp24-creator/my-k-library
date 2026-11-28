@@ -27,6 +27,10 @@ let fsIsTorchOn = false;
 let pcScannedItems = [];
 let pcScanSortCol = "";
 let pcScanSortAsc = true;
+let pcScanCheckpoint = null;
+let pcActiveDirHandle = null;
+let pcPendingDirQueue = [];
+let pcCompletedRelFiles = new Set();
 let touchMode = localStorage.getItem("touchMode") === "true";
 if (localStorage.getItem("touchMode") === null && (navigator.maxTouchPoints > 0 || 'ontouchstart' in window)) {
   touchMode = true;
@@ -743,9 +747,29 @@ function setupEventListeners() {
   const btnPickPcFolder = document.getElementById("btnPickPcFolder");
   const pcFolderInput = document.getElementById("pcFolderInput");
   if (btnPickPcFolder && pcFolderInput) {
-    btnPickPcFolder.onclick = () => pcFolderInput.click();
+    btnPickPcFolder.onclick = async () => {
+      if (typeof window.showDirectoryPicker === "function") {
+        try {
+          const dirHandle = await window.showDirectoryPicker();
+          await scanDirectoryHandleResumable(dirHandle, false);
+          return;
+        } catch (err) {
+          if (err && err.name === "AbortError") return;
+        }
+      }
+      pcFolderInput.click();
+    };
     pcFolderInput.onchange = handlePcFolderSelected;
   }
+
+  const btnSavePcSearch = document.getElementById("btnSavePcSearch");
+  if (btnSavePcSearch) btnSavePcSearch.onclick = saveCurrentPcSearch;
+  const btnLoadPcSearch = document.getElementById("btnLoadPcSearch");
+  if (btnLoadPcSearch) btnLoadPcSearch.onclick = loadSelectedPcSearch;
+  const btnDeletePcSearch = document.getElementById("btnDeletePcSearch");
+  if (btnDeletePcSearch) btnDeletePcSearch.onclick = deleteSelectedPcSearch;
+  const btnResumePcScan = document.getElementById("btnResumePcScan");
+  if (btnResumePcScan) btnResumePcScan.onclick = resumePcScanFromCheckpoint;
 
   const chkPcScanAll = document.getElementById("chkPcScanAll");
   if (chkPcScanAll) {
@@ -1085,7 +1109,304 @@ function setupEventListeners() {
 function openPcScannerModal() {
   if (pcScannerModal) {
     renderLibrarySelectors();
+    renderPcSavedSearchesDropdown();
+    restorePcCheckpointBanner();
     pcScannerModal.style.display = "flex";
+  }
+}
+
+const PC_SAVED_SEARCHES_KEY = "myk_pc_saved_searches";
+const PC_CHECKPOINT_KEY = "myk_pc_scan_checkpoint";
+
+function getPcSavedSearchesMap() {
+  try {
+    return JSON.parse(localStorage.getItem(PC_SAVED_SEARCHES_KEY) || "{}");
+  } catch (e) {
+    return {};
+  }
+}
+
+function savePcCheckpointToStorage(statusText, stoppedAtPath) {
+  const payload = {
+    status: statusText,
+    stoppedAt: stoppedAtPath || "",
+    savedAt: new Date().toISOString(),
+    targetLibrary: (document.getElementById("pcScanTargetLibrary") || {}).value || activeLibrary,
+    minSizeKb: parseInt((document.getElementById("pcScanMinSizeKb") || {}).value) || 0,
+    excludeWords: (document.getElementById("pcScanExcludeWords") || {}).value || "",
+    pendingRelPaths: pcPendingDirQueue.map(q => q.relPrefix),
+    completedRelFiles: Array.from(pcCompletedRelFiles),
+    items: pcScannedItems.map(i => ({
+      selected: i.selected,
+      status: i.status,
+      format: i.format,
+      title: i.title,
+      author: i.author,
+      category: i.category,
+      isbn: i.isbn,
+      sizeBytes: i.sizeBytes,
+      sizeMb: i.sizeMb,
+      sizeFormatted: i.sizeFormatted,
+      relPath: i.relPath,
+      hash: i.hash,
+      existingId: i.existingId,
+      coverUrl: i.coverUrl || ""
+    }))
+  };
+  pcScanCheckpoint = payload;
+  try {
+    localStorage.setItem(PC_CHECKPOINT_KEY, JSON.stringify(payload));
+  } catch (e) {}
+  updatePcResumeButton();
+}
+
+function updatePcResumeButton() {
+  const btn = document.getElementById("btnResumePcScan");
+  if (!btn) return;
+  const pendingCnt = (pcPendingDirQueue && pcPendingDirQueue.length) || (pcScanCheckpoint && pcScanCheckpoint.pendingRelPaths ? pcScanCheckpoint.pendingRelPaths.length : 0);
+  if (pendingCnt > 0) {
+    btn.style.display = "inline-flex";
+    btn.textContent = `▶ Resume from Stop (${pendingCnt})`;
+  } else {
+    btn.style.display = "none";
+  }
+}
+
+function restorePcCheckpointBanner() {
+  try {
+    const raw = localStorage.getItem(PC_CHECKPOINT_KEY);
+    if (!raw) {
+      updatePcResumeButton();
+      return;
+    }
+    const cp = JSON.parse(raw);
+    pcScanCheckpoint = cp;
+    if (cp && cp.pendingRelPaths && cp.pendingRelPaths.length > 0 && pcScannedItems.length === 0) {
+      pcScannedItems = cp.items || [];
+      pcCompletedRelFiles = new Set(cp.completedRelFiles || []);
+      renderPcScannerTable();
+      const statusBanner = document.getElementById("pcScanStatusBanner");
+      if (statusBanner) {
+        statusBanner.innerHTML = `⚡ Unfinished scan checkpoint restored (<strong>${pcScannedItems.length}</strong> books kept${cp.stoppedAt ? `, stopped at <code>${escapeHtml(cp.stoppedAt)}</code>` : ""}). Click <strong>▶ Resume from Stop</strong> to continue.`;
+      }
+    }
+    updatePcResumeButton();
+  } catch (e) {}
+}
+
+function renderPcSavedSearchesDropdown() {
+  const sel = document.getElementById("pcSavedSearchesSelect");
+  if (!sel) return;
+  const curVal = sel.value;
+  sel.innerHTML = `<option value="">— Select a Saved Search or Checkpoint —</option>`;
+  if (localStorage.getItem(PC_CHECKPOINT_KEY)) {
+    const optCp = document.createElement("option");
+    optCp.value = "__AUTO_CHECKPOINT__";
+    optCp.textContent = "⚡ Last Auto-Checkpoint";
+    sel.appendChild(optCp);
+  }
+  const map = getPcSavedSearchesMap();
+  Object.keys(map).sort().forEach(name => {
+    const opt = document.createElement("option");
+    opt.value = name;
+    opt.textContent = `${name} (${(map[name].items || []).length} books)`;
+    sel.appendChild(opt);
+  });
+  if (curVal && Array.from(sel.options).some(o => o.value === curVal)) {
+    sel.value = curVal;
+  }
+}
+
+function saveCurrentPcSearch() {
+  const defaultName = "Search_" + new Date().toISOString().slice(0, 16).replace(/[:T]/g, "_");
+  const name = prompt("Enter a name to save this PC eBook search & current progress:", defaultName);
+  if (!name || !name.trim()) return;
+  const cleanName = name.trim();
+  const map = getPcSavedSearchesMap();
+  map[cleanName] = {
+    savedAt: new Date().toISOString(),
+    targetLibrary: (document.getElementById("pcScanTargetLibrary") || {}).value || activeLibrary,
+    minSizeKb: parseInt((document.getElementById("pcScanMinSizeKb") || {}).value) || 0,
+    excludeWords: (document.getElementById("pcScanExcludeWords") || {}).value || "",
+    pendingRelPaths: pcPendingDirQueue.map(q => q.relPrefix),
+    completedRelFiles: Array.from(pcCompletedRelFiles),
+    items: pcScannedItems.map(i => ({
+      selected: i.selected, status: i.status, format: i.format, title: i.title,
+      author: i.author, category: i.category, isbn: i.isbn, sizeBytes: i.sizeBytes,
+      sizeMb: i.sizeMb, sizeFormatted: i.sizeFormatted, relPath: i.relPath,
+      hash: i.hash, existingId: i.existingId, coverUrl: i.coverUrl || ""
+    }))
+  };
+  localStorage.setItem(PC_SAVED_SEARCHES_KEY, JSON.stringify(map));
+  renderPcSavedSearchesDropdown();
+  const sel = document.getElementById("pcSavedSearchesSelect");
+  if (sel) sel.value = cleanName;
+  const statusBanner = document.getElementById("pcScanStatusBanner");
+  if (statusBanner) statusBanner.innerHTML = `💾 Saved search <strong>${escapeHtml(cleanName)}</strong> (${pcScannedItems.length} books).`;
+}
+
+function loadSelectedPcSearch() {
+  const sel = document.getElementById("pcSavedSearchesSelect");
+  const key = sel ? sel.value : "";
+  if (!key) return alert("Please select a saved search from the dropdown first.");
+  let data = null;
+  if (key === "__AUTO_CHECKPOINT__") {
+    try { data = JSON.parse(localStorage.getItem(PC_CHECKPOINT_KEY) || "null"); } catch (e) {}
+  } else {
+    data = getPcSavedSearchesMap()[key] || null;
+  }
+  if (!data) return alert("Saved search data could not be loaded.");
+
+  if (data.targetLibrary && document.getElementById("pcScanTargetLibrary")) {
+    document.getElementById("pcScanTargetLibrary").value = data.targetLibrary;
+  }
+  if (data.minSizeKb !== undefined && document.getElementById("pcScanMinSizeKb")) {
+    document.getElementById("pcScanMinSizeKb").value = data.minSizeKb;
+  }
+  if (data.excludeWords !== undefined && document.getElementById("pcScanExcludeWords")) {
+    document.getElementById("pcScanExcludeWords").value = data.excludeWords;
+  }
+  pcScannedItems = data.items || [];
+  pcCompletedRelFiles = new Set(data.completedRelFiles || []);
+  pcScanCheckpoint = data;
+  renderPcScannerTable();
+  updatePcResumeButton();
+  const statusBanner = document.getElementById("pcScanStatusBanner");
+  if (statusBanner) {
+    statusBanner.innerHTML = `📂 Loaded <strong>${escapeHtml(key === "__AUTO_CHECKPOINT__" ? "Last Auto-Checkpoint" : key)}</strong> (${pcScannedItems.length} books).`;
+  }
+}
+
+function deleteSelectedPcSearch() {
+  const sel = document.getElementById("pcSavedSearchesSelect");
+  const key = sel ? sel.value : "";
+  if (!key) return;
+  if (!confirm(`Delete '${key === "__AUTO_CHECKPOINT__" ? "Last Auto-Checkpoint" : key}'?`)) return;
+  if (key === "__AUTO_CHECKPOINT__") {
+    localStorage.removeItem(PC_CHECKPOINT_KEY);
+    pcScanCheckpoint = null;
+    pcPendingDirQueue = [];
+  } else {
+    const map = getPcSavedSearchesMap();
+    delete map[key];
+    localStorage.setItem(PC_SAVED_SEARCHES_KEY, JSON.stringify(map));
+  }
+  renderPcSavedSearchesDropdown();
+  updatePcResumeButton();
+}
+
+async function scanDirectoryHandleResumable(rootHandle, isResume) {
+  const allowedFormats = Array.from(document.querySelectorAll(".pc-fmt-chk:checked")).map(c => c.value.toUpperCase());
+  const minBytes = (parseInt(document.getElementById("pcScanMinSizeKb").value) || 0) * 1024;
+  const excludeWords = (document.getElementById("pcScanExcludeWords").value || "")
+    .split(",").map(w => w.trim().toLowerCase()).filter(Boolean);
+  const statusBanner = document.getElementById("pcScanStatusBanner");
+
+  const existingByHash = new Map();
+  const existingByPath = new Map();
+  allBooks.forEach(b => {
+    if (b.file_hash) existingByHash.set(b.file_hash, b);
+    if (b.file_path) existingByPath.set(b.file_path.toLowerCase(), b);
+  });
+
+  pcActiveDirHandle = rootHandle;
+  if (!isResume) {
+    pcScannedItems = [];
+    pcCompletedRelFiles = new Set();
+    pcPendingDirQueue = [{ relPrefix: rootHandle.name, handle: rootHandle }];
+  } else if (pcPendingDirQueue.length === 0) {
+    pcPendingDirQueue = [{ relPrefix: rootHandle.name, handle: rootHandle }];
+  }
+
+  let stoppedAt = "";
+  while (pcPendingDirQueue.length > 0) {
+    const current = pcPendingDirQueue.pop();
+    if (statusBanner) statusBanner.textContent = `Scanning ${current.relPrefix} (${pcScannedItems.length} books found)...`;
+    try {
+      for await (const entry of current.handle.values()) {
+        const entryRel = current.relPrefix + "/" + entry.name;
+        if (entry.kind === "directory") {
+          pcPendingDirQueue.push({ relPrefix: entryRel, handle: entry });
+        } else if (entry.kind === "file") {
+          if (pcCompletedRelFiles.has(entryRel)) continue;
+          const ext = (entry.name.split(".").pop() || "").toUpperCase();
+          if (!allowedFormats.includes(ext)) continue;
+          const file = await entry.getFile();
+          if (file.size < minBytes) continue;
+          const baseName = file.name.replace(/\.[^/.]+$/, "");
+          const baseLower = baseName.toLowerCase();
+          if (excludeWords.some(kw => baseLower.includes(kw))) continue;
+
+          const hash = await computeBrowserFileHash(file);
+          let cleanTitle = baseName.replace(/[_]/g, " ").trim();
+          let author = "Unknown Author";
+          let isbn = "";
+          const isbnMatch = cleanTitle.match(/(97[89][-\s]?\d{1,5}[-\s]?\d{1,7}[-\s]?\d{1,6}[-\s]?\d|\b\d{9}[\dXx]\b)/);
+          if (isbnMatch) {
+            isbn = isbnMatch[0].replace(/[-\s]/g, "");
+            cleanTitle = cleanTitle.replace(isbnMatch[0], "").trim();
+          }
+          if (cleanTitle.includes(" - ")) {
+            const sp = cleanTitle.split(" - ");
+            author = sp[0].trim();
+            cleanTitle = sp.slice(1).join(" - ").trim();
+          }
+          const category = inferCategoryFromPathAndTitle(entryRel, cleanTitle);
+          let status = "New", selected = true, existingId = null;
+          if (existingByPath.has(entryRel.toLowerCase())) {
+            status = "Already Linked"; selected = false;
+            existingId = existingByPath.get(entryRel.toLowerCase()).id;
+          } else if (existingByHash.has(hash)) {
+            status = "Moved - Auto-Relink"; selected = true;
+            existingId = existingByHash.get(hash).id;
+          }
+
+          pcScannedItems.push({
+            selected, status, format: ext, title: cleanTitle || baseName, author, category, isbn,
+            sizeBytes: file.size, sizeMb: file.size / 1048576,
+            sizeFormatted: (file.size / 1048576).toFixed(2) + " MB",
+            relPath: entryRel, hash, existingId, fileObj: file
+          });
+          pcCompletedRelFiles.add(entryRel);
+        }
+      }
+      if (pcScannedItems.length % 15 === 0) savePcCheckpointToStorage("Scanning", current.relPrefix);
+    } catch (err) {
+      pcPendingDirQueue.push(current);
+      stoppedAt = current.relPrefix;
+      break;
+    }
+  }
+
+  if (stoppedAt) {
+    savePcCheckpointToStorage("Offline Stopped", stoppedAt);
+    renderPcSavedSearchesDropdown();
+    renderPcScannerTable();
+    if (statusBanner) {
+      statusBanner.innerHTML = `⚠️ Location went offline at <code>${escapeHtml(stoppedAt)}</code> — <strong>${pcScannedItems.length}</strong> books kept, checkpoint saved. Reconnect &amp; click <strong>▶ Resume from Stop</strong>.`;
+    }
+  } else {
+    savePcCheckpointToStorage("Completed", "");
+    renderPcSavedSearchesDropdown();
+    renderPcScannerTable();
+    if (statusBanner) {
+      statusBanner.innerHTML = `✅ Scan Complete: Found <strong>${pcScannedItems.length}</strong> eBooks.`;
+    }
+  }
+}
+
+async function resumePcScanFromCheckpoint() {
+  if (pcPendingDirQueue.length > 0 && pcActiveDirHandle) {
+    await scanDirectoryHandleResumable(pcActiveDirHandle, true);
+    return;
+  }
+  if (typeof window.showDirectoryPicker === "function") {
+    try {
+      const dirHandle = await window.showDirectoryPicker();
+      await scanDirectoryHandleResumable(dirHandle, true);
+    } catch (err) {
+      if (err && err.name !== "AbortError") alert("Could not resume folder scan: " + err.message);
+    }
   }
 }
 
@@ -1219,6 +1540,10 @@ async function handlePcFolderSelected(e) {
   const linkedCnt = pcScannedItems.filter(i => i.status === "Already Linked").length;
   statusBanner.innerHTML = `✅ Found <strong>${pcScannedItems.length}</strong> eBooks (<strong>${newCnt}</strong> New, <strong>${movedCnt}</strong> Moved/Auto-Relinkable, <strong>${linkedCnt}</strong> Already Linked). Review or edit categories below before importing.`;
 
+  pcPendingDirQueue = [];
+  pcCompletedRelFiles = new Set(pcScannedItems.map(i => i.relPath));
+  savePcCheckpointToStorage("Completed", "");
+  renderPcSavedSearchesDropdown();
   renderPcScannerTable();
 }
 

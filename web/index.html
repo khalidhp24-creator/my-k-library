@@ -563,6 +563,17 @@
     <div class="modal-body" style="display:flex; flex-direction:column; gap:14px;">
       <!-- Scanner Filter Controls -->
       <div class="pc-scanner-controls">
+        <div class="pc-scanner-row" style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; padding:8px 10px;">
+          <span style="font-size:0.8rem; font-weight:700; color:#334155;">💾 Saved Searches:</span>
+          <select id="pcSavedSearchesSelect" class="form-control form-control-sm" style="flex:1; min-width:180px;">
+            <option value="">— Select a Saved Search or Checkpoint —</option>
+          </select>
+          <button type="button" class="btn btn-secondary btn-sm" id="btnSavePcSearch">💾 Save Search</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btnLoadPcSearch">📂 Load</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btnDeletePcSearch">🗑 Delete</button>
+          <button type="button" class="btn btn-warning btn-sm" id="btnResumePcScan" style="display:none;">▶ Resume from Stop</button>
+        </div>
+
         <div class="pc-scanner-row">
           <div style="flex:1; min-width:200px;">
             <label class="sidebar-label" style="color:#475569;">TARGET LIBRARY</label>
