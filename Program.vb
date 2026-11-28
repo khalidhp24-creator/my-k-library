@@ -11,6 +11,8 @@ Imports System.Text.RegularExpressions
 Imports System.Threading
 Imports System.Threading.Tasks
 Imports System.Diagnostics
+Imports System.Security.Cryptography
+Imports System.IO.Compression
 Imports Microsoft.VisualBasic
 
 ' ======================================================================
@@ -29,10 +31,18 @@ Public Module Program
     Public AppPassword As String = "admin123"
     Public LogoutRequested As Boolean = False
     
+    Public Const SUPABASE_URL As String = "https://kgvopwljwpeqkaindqbs.supabase.co"
+    Public Const SUPABASE_KEY As String = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imtndm9wd2xqd3BlcWthaW5kcWJzIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTI5NjYxMjAsImV4cCI6MjEwODU0MjEyMH0.M1MN2YSrZgCWC__9YOWVXRG34zxE8Wd7GrqnY6g1HHM"
+    
     Public listener As HttpListener = Nothing
     
     <STAThread>
     Public Sub Main()
+        Try
+            ServicePointManager.SecurityProtocol = ServicePointManager.SecurityProtocol Or CType(3072, SecurityProtocolType) Or CType(12288, SecurityProtocolType)
+        Catch
+            ServicePointManager.SecurityProtocol = ServicePointManager.SecurityProtocol Or CType(3072, SecurityProtocolType)
+        End Try
         Application.EnableVisualStyles()
         Application.SetCompatibleTextRenderingDefault(False)
         
@@ -99,7 +109,7 @@ Public Module Program
                 Catch
                 End Try
 
-                ' ADD NEW COLUMNS
+                ' ADD NEW COLUMNS (Including Digital eBook & Link Manager columns)
                 Dim newCols As String() = {
                     "[Author2] VARCHAR(255)", "[Author3] VARCHAR(255)", "[Author4] VARCHAR(255)", 
                     "[Author5] VARCHAR(255)", "[Author6] VARCHAR(255)", "[Author7] VARCHAR(255)", 
@@ -109,7 +119,10 @@ Public Module Program
                     "[Series] VARCHAR(255)", "[CoverPath] VARCHAR(255)", "[BackPath] VARCHAR(255)", 
                     "[Genre] VARCHAR(255)", "[Description] MEMO", "[Language] VARCHAR(50)", 
                     "[Weight] VARCHAR(50)", "[Dimensions] VARCHAR(100)", "[LCCN] VARCHAR(50)", 
-                    "[OCLC] VARCHAR(50)", "[Subjects] MEMO", "[ScannedPages] MEMO"
+                    "[OCLC] VARCHAR(50)", "[Subjects] MEMO", "[ScannedPages] MEMO",
+                    "[ReadingUrl] VARCHAR(255)", "[IsEBook] BIT",
+                    "[BookFormat] VARCHAR(50)", "[FilePath] MEMO", "[FileHash] VARCHAR(100)",
+                    "[FileSizeBytes] INTEGER", "[LinkStatus] VARCHAR(50)", "[ExternalUrl] MEMO"
                 }
                 For Each col In newCols
                     Try
@@ -118,6 +131,15 @@ Public Module Program
                     Catch
                     End Try
                 Next
+
+                ' Backfill defaults for BookFormat and LinkStatus
+                Try
+                    Dim cmdDef1 As New OleDbCommand("UPDATE Books SET BookFormat = 'Physical' WHERE BookFormat IS NULL OR BookFormat = ''", conn)
+                    cmdDef1.ExecuteNonQuery()
+                    Dim cmdDef2 As New OleDbCommand("UPDATE Books SET LinkStatus = 'Physical' WHERE LinkStatus IS NULL OR LinkStatus = ''", conn)
+                    cmdDef2.ExecuteNonQuery()
+                Catch
+                End Try
 
                 ' Ensure Settings table exists
                 Try
@@ -179,12 +201,17 @@ Public Module Program
                 Catch
                 End Try
 
-                ' Seed default library if none exists
+                ' Seed default library and Digital Library if none exists
                 Dim chkLib As New OleDbCommand("SELECT COUNT(*) FROM Libraries", conn)
                 If Convert.ToInt32(chkLib.ExecuteScalar()) = 0 Then
                     Dim cmdLib As New OleDbCommand("INSERT INTO Libraries (LibName) VALUES ('Default Library')", conn)
                     cmdLib.ExecuteNonQuery()
                 End If
+                Try
+                    Dim cmdDigLib As New OleDbCommand("INSERT INTO Libraries (LibName) VALUES ('Digital Library')", conn)
+                    cmdDigLib.ExecuteNonQuery()
+                Catch
+                End Try
             End Using
         Catch ex As Exception
             MessageBox.Show("Database Initialization Warning: " & ex.Message)
@@ -223,6 +250,142 @@ Public Module Program
             End Using
         Catch
         End Try
+    End Sub
+
+    ' Compute fast SHA-256 fingerprint (first 64KB + last 64KB + file length) for instant deduplication & moved-file auto-relinking
+    Public Function ComputeFastFileHash(filePath As String) As String
+        Try
+            Dim fi As New FileInfo(filePath)
+            If Not fi.Exists Then Return ""
+            Dim len As Long = fi.Length
+            Dim chunkSize As Integer = 65536
+            Using fs As New FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)
+                Using sha As SHA256 = SHA256.Create()
+                    Using ms As New MemoryStream()
+                        Dim sizeBytes As Byte() = BitConverter.GetBytes(len)
+                        ms.Write(sizeBytes, 0, sizeBytes.Length)
+                        
+                        Dim buf(chunkSize - 1) As Byte
+                        Dim read1 As Integer = fs.Read(buf, 0, chunkSize)
+                        If read1 > 0 Then ms.Write(buf, 0, read1)
+                        
+                        If len > chunkSize * 2 Then
+                            fs.Seek(len - chunkSize, SeekOrigin.Begin)
+                            Dim read2 As Integer = fs.Read(buf, 0, chunkSize)
+                            If read2 > 0 Then ms.Write(buf, 0, read2)
+                        End If
+                        
+                        Dim hashBytes As Byte() = sha.ComputeHash(ms.ToArray())
+                        Dim sb As New StringBuilder()
+                        For Each b As Byte In hashBytes
+                            sb.Append(b.ToString("x2"))
+                        Next
+                        Return sb.ToString()
+                    End Using
+                End Using
+            End Using
+        Catch
+            Return ""
+        End Try
+    End Function
+
+    Public Function FormatFileSize(bytes As Long) As String
+        If bytes <= 0 Then Return "—"
+        If bytes < 1024 Then Return bytes & " B"
+        If bytes < 1048576 Then Return (bytes / 1024.0).ToString("0.0") & " KB"
+        Return (bytes / 1048576.0).ToString("0.00") & " MB"
+    End Function
+
+    Public Function GetUniqueDestPath(destDir As String, fileName As String) As String
+        Dim candidate As String = Path.Combine(destDir, fileName)
+        If Not File.Exists(candidate) Then Return candidate
+        Dim baseName As String = Path.GetFileNameWithoutExtension(fileName)
+        Dim ext As String = Path.GetExtension(fileName)
+        Dim counter As Integer = 2
+        While True
+            candidate = Path.Combine(destDir, String.Format("{0} ({1}){2}", baseName, counter, ext))
+            If Not File.Exists(candidate) Then Return candidate
+            counter += 1
+        End While
+        Return candidate
+    End Function
+
+    Public Function EnsureCategoryId(conn As OleDbConnection, categoryName As String) As Object
+        If String.IsNullOrEmpty(categoryName) Then Return DBNull.Value
+        Dim cleanCat As String = categoryName.Trim()
+        If String.IsNullOrEmpty(cleanCat) Then Return DBNull.Value
+        Try
+            Using cmdFind As New OleDbCommand("SELECT CatID FROM BookCategories WHERE CategoryName = ?", conn)
+                cmdFind.Parameters.AddWithValue("?", cleanCat)
+                Dim res = cmdFind.ExecuteScalar()
+                If res IsNot Nothing AndAlso res IsNot DBNull.Value Then
+                    Return Convert.ToInt32(res)
+                End If
+            End Using
+            Using cmdIns As New OleDbCommand("INSERT INTO BookCategories (CategoryName) VALUES (?)", conn)
+                cmdIns.Parameters.AddWithValue("?", cleanCat)
+                cmdIns.ExecuteNonQuery()
+            End Using
+            Using cmdFind2 As New OleDbCommand("SELECT CatID FROM BookCategories WHERE CategoryName = ?", conn)
+                cmdFind2.Parameters.AddWithValue("?", cleanCat)
+                Dim res2 = cmdFind2.ExecuteScalar()
+                If res2 IsNot Nothing AndAlso res2 IsNot DBNull.Value Then
+                    Return Convert.ToInt32(res2)
+                End If
+            End Using
+        Catch
+        End Try
+        Return DBNull.Value
+    End Function
+
+    Public Sub SyncBookToSupabaseAsync(title As String, author As String, genre As String, isbn As String, libName As String, bookFormat As String, filePath As String, fileHash As String, fileSize As Long, linkStatus As String, externalUrl As String, coverUrl As String)
+        Task.Run(Sub()
+            Try
+                Dim q As String = Chr(34)
+                Dim Esc As Func(Of String, String) = Function(s As String) As String
+                    If String.IsNullOrEmpty(s) Then Return ""
+                    Return s.Replace("\", "\\").Replace(q, "\" & q).Replace(vbCr, " ").Replace(vbLf, " ").Trim()
+                End Function
+
+                Dim isEb As String = If(String.IsNullOrEmpty(bookFormat) OrElse bookFormat.Equals("Physical", StringComparison.OrdinalIgnoreCase), "false", "true")
+                Dim readUrl As String = If(Not String.IsNullOrEmpty(externalUrl), externalUrl, filePath)
+
+                Dim sb As New StringBuilder("{")
+                sb.AppendFormat("{0}title{0}:{0}{1}{0},", q, Esc(title))
+                sb.AppendFormat("{0}author{0}:{0}{1}{0},", q, Esc(If(String.IsNullOrEmpty(author), "Unknown Author", author)))
+                sb.AppendFormat("{0}genre{0}:{0}{1}{0},", q, Esc(genre))
+                sb.AppendFormat("{0}isbn{0}:{0}{1}{0},", q, Esc(isbn))
+                sb.AppendFormat("{0}library_name{0}:{0}{1}{0},", q, Esc(libName))
+                sb.AppendFormat("{0}is_ebook{0}:{1},", q, isEb)
+                sb.AppendFormat("{0}ebook_format{0}:{0}{1}{0},", q, Esc(bookFormat))
+                sb.AppendFormat("{0}book_format{0}:{0}{1}{0},", q, Esc(bookFormat))
+                sb.AppendFormat("{0}file_path{0}:{0}{1}{0},", q, Esc(filePath))
+                sb.AppendFormat("{0}file_hash{0}:{0}{1}{0},", q, Esc(fileHash))
+                sb.AppendFormat("{0}file_size_bytes{0}:{1},", q, fileSize)
+                sb.AppendFormat("{0}link_status{0}:{0}{1}{0},", q, Esc(linkStatus))
+                sb.AppendFormat("{0}external_url{0}:{0}{1}{0},", q, Esc(externalUrl))
+                sb.AppendFormat("{0}reading_url{0}:{0}{1}{0},", q, Esc(readUrl))
+                sb.AppendFormat("{0}cover_path{0}:{0}{1}{0}", q, Esc(coverUrl))
+                sb.Append("}")
+
+                Dim req As HttpWebRequest = DirectCast(WebRequest.Create(SUPABASE_URL & "/rest/v1/books"), HttpWebRequest)
+                req.Method = "POST"
+                req.ContentType = "application/json"
+                req.Headers.Add("apikey", SUPABASE_KEY)
+                req.Headers.Add("Authorization", "Bearer " & SUPABASE_KEY)
+                req.Headers.Add("Prefer", "return=minimal")
+                req.Timeout = 8000
+
+                Dim bodyBytes As Byte() = Encoding.UTF8.GetBytes(sb.ToString())
+                req.ContentLength = bodyBytes.Length
+                Using st = req.GetRequestStream()
+                    st.Write(bodyBytes, 0, bodyBytes.Length)
+                End Using
+                Using resp = req.GetResponse()
+                End Using
+            Catch
+            End Try
+        End Sub)
     End Sub
     
     Public Sub LoadImageSafe(pic As PictureBox, imagePath As String)
@@ -286,7 +449,7 @@ Public Module Program
                 Try
                     Using conn As New OleDbConnection(connString)
                         conn.Open()
-                        Dim cmd As New OleDbCommand("SELECT ID, Title, Author, ISBN, PubYear, Pages, Genre FROM Books WHERE LibraryName = ? ORDER BY ID DESC", conn)
+                        Dim cmd As New OleDbCommand("SELECT ID, Title, Author, ISBN, PubYear, Pages, Genre, BookFormat, FilePath, LinkStatus FROM Books WHERE LibraryName = ? ORDER BY ID DESC", conn)
                         cmd.Parameters.AddWithValue("?", libraryName)
                         Dim dt As New DataTable()
                         Using adapter As New OleDbDataAdapter(cmd)
@@ -394,7 +557,25 @@ Public Module Program
             If String.IsNullOrEmpty(relPath) Then relPath = "index.html"
             Dim localFilePath = Path.Combine(webDir, relPath)
 
-            If File.Exists(localFilePath) Then
+            If rawPath = "/api/open-local" Then
+                Dim targetPath As String = req.QueryString("path")
+                Dim mode As String = If(req.QueryString("mode"), "book")
+                If Not String.IsNullOrEmpty(targetPath) AndAlso File.Exists(targetPath) Then
+                    If mode = "folder" Then
+                        Process.Start("explorer.exe", "/select,""" & targetPath & """")
+                    Else
+                        Process.Start(targetPath)
+                    End If
+                    Dim okBuf = Encoding.UTF8.GetBytes("{""ok"":true}")
+                    resp.ContentType = "application/json"
+                    resp.OutputStream.Write(okBuf, 0, okBuf.Length)
+                Else
+                    resp.StatusCode = 404
+                    Dim errBuf = Encoding.UTF8.GetBytes("{""ok"":false,""error"":""File not found on local PC""}")
+                    resp.ContentType = "application/json"
+                    resp.OutputStream.Write(errBuf, 0, errBuf.Length)
+                End If
+            ElseIf File.Exists(localFilePath) Then
                 Dim ext = Path.GetExtension(localFilePath).ToLower()
                 Dim mime = "application/octet-stream"
                 If ext = ".html" OrElse ext = ".htm" Then mime = "text/html; charset=UTF-8"
@@ -451,15 +632,19 @@ Public Module Program
         Try
             Using conn As New OleDbConnection(connString)
                 conn.Open()
-                Dim cmd As New OleDbCommand("SELECT TOP 50 Title, Author, ISBN FROM Books WHERE LibraryName = ? ORDER BY ID DESC", conn)
+                Dim cmd As New OleDbCommand("SELECT TOP 100 Title, Author, ISBN, BookFormat, FilePath, LinkStatus, Genre FROM Books WHERE LibraryName = ? ORDER BY ID DESC", conn)
                 cmd.Parameters.AddWithValue("?", currentLibrary)
                 Dim reader = cmd.ExecuteReader()
                 Dim sb As New StringBuilder("[")
                 While reader.Read()
-                    sb.AppendFormat("{{""title"":""{0}"",""author"":""{1}"",""isbn"":""{2}""}},",
+                    sb.AppendFormat("{{""title"":""{0}"",""author"":""{1}"",""isbn"":""{2}"",""format"":""{3}"",""path"":""{4}"",""status"":""{5}"",""genre"":""{6}""}},",
                                      reader("Title").ToString().Replace("""", "'"),
                                      reader("Author").ToString().Replace("""", "'"),
-                                     reader("ISBN").ToString())
+                                     reader("ISBN").ToString(),
+                                     If(reader("BookFormat") Is DBNull.Value, "Physical", reader("BookFormat").ToString()),
+                                     If(reader("FilePath") Is DBNull.Value, "", reader("FilePath").ToString().Replace("\", "\\").Replace("""", "'")),
+                                     If(reader("LinkStatus") Is DBNull.Value, "Physical", reader("LinkStatus").ToString()),
+                                     If(reader("Genre") Is DBNull.Value, "", reader("Genre").ToString().Replace("""", "'")))
                 End While
                 If sb.Length > 1 Then sb.Length -= 1
                 sb.Append("]")
@@ -490,8 +675,8 @@ Public Module Program
         ".isbn-tag { font-size: 0.75rem; background: #eceff1; padding: 2px 6px; border-radius: 4px; color: #546e7a; margin-left: 8px; font-family: monospace; }" & _
         "</style></head><body>" & _
         "<div class='container'>" & _
-        "  <div class='card'><h1>📂 My K Library</h1><p class='subtitle'>Minimalist Web Archive Dashboard (v2.0)</p></div>" & _
-        "  <input type='text' id='search' class='search-bar' placeholder='Search by title, author or isbn...' onkeyup='filterBooks()'>" & _
+        "  <div class='card'><h1>📂 My K Library</h1><p class='subtitle'>Minimalist Web Archive Dashboard (v2.2)</p></div>" & _
+        "  <input type='text' id='search' class='search-bar' placeholder='Search by title, author, format or isbn...' onkeyup='filterBooks()'>" & _
         "  <div class='card'>" & _
         "    <h3 style='margin-top:0; color:#455a64;'>Books Collection</h3>" & _
         "    <div id='bookList' class='book-list'>Loading books...</div>" & _
@@ -514,8 +699,8 @@ Public Module Program
         "    <div class='book-item'>" & _
         "      <div class='book-icon'>📕</div>" & _
         "      <div class='book-info'>" & _
-        "        <div class='book-title'>${escapeHtml(b.title)} ${b.isbn ? `<span class='isbn-tag'>ISBN: ${escapeHtml(b.isbn)}</span>` : ''}</div>" & _
-        "        <div class='book-author'>by ${escapeHtml(b.author || 'Unknown Author')}</div>" & _
+        "        <div class='book-title'>${escapeHtml(b.title)} <span class='isbn-tag'>${escapeHtml(b.format || 'Physical')}</span> ${b.isbn ? `<span class='isbn-tag'>ISBN: ${escapeHtml(b.isbn)}</span>` : ''}</div>" & _
+        "        <div class='book-author'>by ${escapeHtml(b.author || 'Unknown Author')} ${b.genre ? ' · ' + escapeHtml(b.genre) : ''}</div>" & _
         "      </div>" & _
         "    </div>`" & _
         "  ).join('');" & _
@@ -529,6 +714,7 @@ Public Module Program
         "  const filtered = allBooks.filter(b => " & _
         "    (b.title && b.title.toLowerCase().includes(q)) || " & _
         "    (b.author && b.author.toLowerCase().includes(q)) || " & _
+        "    (b.format && b.format.toLowerCase().includes(q)) || " & _
         "    (b.isbn && b.isbn.toLowerCase().includes(q))" & _
         "  );" & _
         "  render(filtered);" & _
@@ -574,7 +760,10 @@ Public Module ThemeManager
     End Sub
     
     Private Sub ApplyThemeToControl(c As Control)
-        ' Exclude controls in the sidebar
+        ' Exclude controls in the sidebar or fixed dark header banners
+        If c.Name = "pnlTopBanner" OrElse (c.Parent IsNot Nothing AndAlso (c.Parent.Name = "pnlTopBanner" OrElse (c.Parent.Parent IsNot Nothing AndAlso c.Parent.Parent.Name = "pnlTopBanner"))) Then
+            Return
+        End If
         If c.Parent IsNot Nothing AndAlso (c.Parent.Name = "pnlSidebar" OrElse (c.Parent.Parent IsNot Nothing AndAlso c.Parent.Parent.Name = "pnlSidebar")) Then
             If TypeOf c Is Label Then
                 If c.Name = "lblBrand" Then
@@ -648,7 +837,6 @@ Public Module ThemeManager
         Next
     End Sub
 End Module
-
 ' ======================================================================
 ' CLASS: LoginForm
 ' Description: Secure entry authentication page.
@@ -674,6 +862,7 @@ Public Class LoginForm
         Me.Font = New Font("Segoe UI", 9.5F)
         
         Dim pnlTop As New Panel() With {
+            .Name = "pnlTopBanner",
             .Dock = DockStyle.Top,
             .Height = 70,
             .BackColor = Color.FromArgb(34, 42, 53)
@@ -787,8 +976,8 @@ Public Class LoginForm
         lblServerStatus.ForeColor = Color.Gray
         Task.Run(Sub()
             Try
-                Dim req = Net.WebRequest.Create("https://kgvopwljwpeqkaindqbs.supabase.co/rest/v1/books?select=id&limit=1")
-                req.Headers.Add("apikey", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imtndm9wd2xqd3BlcWthaW5kcWJzIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTI5NjYxMjAsImV4cCI6MjEwODU0MjEyMH0.M1MN2YSrZgCWC__9YOWVXRG34zxE8Wd7GrqnY6g1HHM")
+                Dim req = Net.WebRequest.Create(Program.SUPABASE_URL & "/rest/v1/books?select=id&limit=1")
+                req.Headers.Add("apikey", Program.SUPABASE_KEY)
                 req.Timeout = 4000
                 Dim sw = Stopwatch.StartNew()
                 Using resp = req.GetResponse()
@@ -866,7 +1055,7 @@ End Class
 
 ' ======================================================================
 ' CLASS: MainForm
-' Description: Main window with library selector, toolbar, search, and books grid.
+' Description: Main window with library selector, toolbar, search, format filters, and books grid.
 ' ======================================================================
 Public Class MainForm
     Inherits Form
@@ -881,6 +1070,7 @@ Public Class MainForm
     
     ' Sidebar controls
     Private btnSidebarLibraries As Button
+    Private btnSidebarScanner As Button
     Private btnSidebarSettings As Button
     Private btnSidebarLock As Button
     Private btnSidebarTouch As Button
@@ -888,10 +1078,12 @@ Public Class MainForm
     
     ' Toolbar / search controls
     Private cmbLibraries As ComboBox
+    Private cmbFormatFilter As ComboBox
     Private txtSearch As TextBox
     
     ' Stats card values
     Private lblCardBooksVal As Label
+    Private lblCardEbooksVal As Label
     Private lblCardCatVal As Label
     Private lblCardServVal As Label
     
@@ -907,6 +1099,9 @@ Public Class MainForm
     Private btnAdd As Button
     Private btnEdit As Button
     Private btnDelete As Button
+    Private btnOpenBook As Button
+    Private btnOpenFolder As Button
+    Private btnScanPcEbooks As Button
     Private btnReadOnline As Button
     
     Public Sub New()
@@ -919,9 +1114,9 @@ Public Class MainForm
     End Sub
     
     Private Sub InitializeComponent()
-        Me.Text = "My K Library - 2.0.0"
-        Me.Size = New Size(1000, 650)
-        Me.MinimumSize = New Size(850, 550)
+        Me.Text = "My K Library - 2.2.0 (PC eBook Scanner & Cloud Edition)"
+        Me.Size = New Size(1180, 700)
+        Me.MinimumSize = New Size(920, 580)
         Me.StartPosition = FormStartPosition.CenterScreen
         Me.Font = New Font("Segoe UI", Program.BaseFontSize)
         Me.DoubleBuffered = True
@@ -940,7 +1135,7 @@ Public Class MainForm
         ' Brand / logo
         Dim lblBrand As New Label() With {
             .Name = "lblBrand",
-            .Text = "📚 K-LIBRARY v2.0",
+            .Text = "📚 K-LIBRARY v2.2",
             .Font = New Font("Segoe UI Semibold", 13.5F, FontStyle.Bold),
             .ForeColor = Color.White,
             .Location = New Point(18, 25),
@@ -981,10 +1176,26 @@ Public Class MainForm
         btnSidebarLibraries.FlatAppearance.MouseOverBackColor = Color.FromArgb(48, 58, 73)
         AddHandler btnSidebarLibraries.Click, AddressOf btnSidebarLibraries_Click
         pnlSidebar.Controls.Add(btnSidebarLibraries)
+
+        btnSidebarScanner = New Button() With {
+            .Text = "   🔍 Scan PC eBooks",
+            .Location = New Point(10, 140),
+            .Width = 220,
+            .Height = 40,
+            .FlatStyle = FlatStyle.Flat,
+            .ForeColor = Color.FromArgb(129, 230, 217),
+            .Font = New Font("Segoe UI Semibold", 9.5F, FontStyle.Bold),
+            .TextAlign = ContentAlignment.MiddleLeft,
+            .Cursor = Cursors.Hand
+        }
+        btnSidebarScanner.FlatAppearance.BorderSize = 0
+        btnSidebarScanner.FlatAppearance.MouseOverBackColor = Color.FromArgb(48, 58, 73)
+        AddHandler btnSidebarScanner.Click, AddressOf btnScanPcEbooks_Click
+        pnlSidebar.Controls.Add(btnSidebarScanner)
         
         btnSidebarSettings = New Button() With {
             .Text = "   ⚙ Settings",
-            .Location = New Point(10, 140),
+            .Location = New Point(10, 185),
             .Width = 220,
             .Height = 40,
             .FlatStyle = FlatStyle.Flat,
@@ -999,7 +1210,7 @@ Public Class MainForm
         pnlSidebar.Controls.Add(btnSidebarSettings)
         
         btnSidebarLock = New Button() With {
-            .Location = New Point(10, 185),
+            .Location = New Point(10, 230),
             .Width = 220,
             .Height = 40,
             .FlatStyle = FlatStyle.Flat,
@@ -1014,7 +1225,7 @@ Public Class MainForm
         
         btnSidebarTouch = New Button() With {
             .Text = "   🖐️ Touch Mode",
-            .Location = New Point(10, 230),
+            .Location = New Point(10, 275),
             .Width = 220,
             .Height = 40,
             .FlatStyle = FlatStyle.Flat,
@@ -1030,7 +1241,7 @@ Public Class MainForm
         
         btnSidebarLogout = New Button() With {
             .Text = "   🚪 Sign Out",
-            .Location = New Point(10, 275),
+            .Location = New Point(10, 320),
             .Width = 220,
             .Height = 40,
             .FlatStyle = FlatStyle.Flat,
@@ -1077,7 +1288,6 @@ Public Class MainForm
         }
         Me.Controls.Add(pnlContent)
         
-        ' Ensure proper docking order (pnlSidebar docks first, pnlContent fills the remaining space)
         pnlSidebar.SendToBack()
         pnlContent.BringToFront()
         
@@ -1100,7 +1310,7 @@ Public Class MainForm
         
         lblSubTitle = New Label() With {
             .Name = "lblSubTitle",
-            .Text = "Manage books, update metadata, and harvest covers",
+            .Text = "Manage physical & digital eBooks (.pdf, .epub, .mobi, .azw3, .djvu), categorize & verify links",
             .Font = New Font("Segoe UI", 8.5F),
             .ForeColor = Color.Gray,
             .Location = New Point(25, 48),
@@ -1108,11 +1318,11 @@ Public Class MainForm
         }
         pnlHeader.Controls.Add(lblSubTitle)
         
-        ' Search and selector controls arranged on the right of header using a right-docked panel
+        ' Search, Format Filter, and Library Selector controls arranged on the right of header
         Dim pnlHeaderRight As New Panel() With {
             .Name = "pnlHeaderRight",
             .Dock = DockStyle.Right,
-            .Width = 380,
+            .Width = 540,
             .BackColor = Color.Transparent
         }
         pnlHeader.Controls.Add(pnlHeaderRight)
@@ -1120,34 +1330,52 @@ Public Class MainForm
         Dim lblSelectLib As New Label() With {
             .Text = "Library:",
             .Font = New Font("Segoe UI Semibold", 9.0F, FontStyle.Bold),
-            .Location = New Point(10, 32),
+            .Location = New Point(5, 32),
             .AutoSize = True
         }
         pnlHeaderRight.Controls.Add(lblSelectLib)
         
         cmbLibraries = New ComboBox() With {
-            .Location = New Point(65, 28),
-            .Width = 110,
+            .Location = New Point(58, 28),
+            .Width = 125,
             .DropDownStyle = ComboBoxStyle.DropDownList
         }
         AddHandler cmbLibraries.SelectedIndexChanged, AddressOf cmbLibraries_SelectedIndexChanged
         pnlHeaderRight.Controls.Add(cmbLibraries)
+
+        Dim lblFormat As New Label() With {
+            .Text = "Format:",
+            .Font = New Font("Segoe UI Semibold", 9.0F, FontStyle.Bold),
+            .Location = New Point(192, 32),
+            .AutoSize = True
+        }
+        pnlHeaderRight.Controls.Add(lblFormat)
+
+        cmbFormatFilter = New ComboBox() With {
+            .Location = New Point(246, 28),
+            .Width = 100,
+            .DropDownStyle = ComboBoxStyle.DropDownList
+        }
+        cmbFormatFilter.Items.AddRange(New String() {"All Formats", "All eBooks", "PDF", "EPUB", "MOBI", "AZW3", "DJVU", "Physical", "Broken Links"})
+        cmbFormatFilter.SelectedIndex = 0
+        AddHandler cmbFormatFilter.SelectedIndexChanged, AddressOf ApplyCatalogFilters
+        pnlHeaderRight.Controls.Add(cmbFormatFilter)
         
         Dim lblSearch As New Label() With {
             .Text = "Search:",
             .Font = New Font("Segoe UI Semibold", 9.0F, FontStyle.Bold),
-            .Location = New Point(190, 32),
+            .Location = New Point(355, 32),
             .AutoSize = True
         }
         pnlHeaderRight.Controls.Add(lblSearch)
         
         txtSearch = New TextBox() With {
-            .Location = New Point(245, 28),
+            .Location = New Point(406, 28),
             .Width = 120,
             .BorderStyle = BorderStyle.FixedSingle,
             .Font = New Font("Segoe UI", 9.5F)
         }
-        AddHandler txtSearch.TextChanged, AddressOf txtSearch_TextChanged
+        AddHandler txtSearch.TextChanged, AddressOf ApplyCatalogFilters
         pnlHeaderRight.Controls.Add(txtSearch)
         
         ' 4. Stats Panel (docked Top)
@@ -1158,10 +1386,10 @@ Public Class MainForm
         }
         pnlContent.Controls.Add(pnlStats)
         
-        ' Card 1: Books
+        ' Card 1: Total Books
         Dim cardBooks As New Panel() With {
             .Name = "cardBooks",
-            .Size = New Size(160, 58),
+            .Size = New Size(155, 58),
             .Location = New Point(25, 8),
             .BorderStyle = BorderStyle.None
         }
@@ -1182,12 +1410,37 @@ Public Class MainForm
             .AutoSize = True
         }
         cardBooks.Controls.Add(lblCardBooksVal)
+
+        ' Card 2: Digital eBooks
+        Dim cardEbooks As New Panel() With {
+            .Name = "cardEbooks",
+            .Size = New Size(165, 58),
+            .Location = New Point(195, 8),
+            .BorderStyle = BorderStyle.None
+        }
+        pnlStats.Controls.Add(cardEbooks)
+        Dim lblCardEbooksTitle As New Label() With {
+            .Name = "lblCardEbooksTitle",
+            .Text = "LOCAL PC E-BOOKS",
+            .Font = New Font("Segoe UI", 7.5F, FontStyle.Bold),
+            .Location = New Point(12, 10),
+            .AutoSize = True
+        }
+        cardEbooks.Controls.Add(lblCardEbooksTitle)
+        lblCardEbooksVal = New Label() With {
+            .Name = "lblCardEbooksVal",
+            .Text = "0",
+            .Font = New Font("Segoe UI Semibold", 13.0F, FontStyle.Bold),
+            .Location = New Point(12, 26),
+            .AutoSize = True
+        }
+        cardEbooks.Controls.Add(lblCardEbooksVal)
         
-        ' Card 2: Categories
+        ' Card 3: Categories
         Dim cardCategories As New Panel() With {
             .Name = "cardCategories",
-            .Size = New Size(160, 58),
-            .Location = New Point(200, 8),
+            .Size = New Size(155, 58),
+            .Location = New Point(375, 8),
             .BorderStyle = BorderStyle.None
         }
         pnlStats.Controls.Add(cardCategories)
@@ -1208,11 +1461,11 @@ Public Class MainForm
         }
         cardCategories.Controls.Add(lblCardCatVal)
         
-        ' Card 3: Dashboard Server
+        ' Card 4: Dashboard Server
         Dim cardServer As New Panel() With {
             .Name = "cardServer",
             .Size = New Size(200, 58),
-            .Location = New Point(375, 8),
+            .Location = New Point(545, 8),
             .BorderStyle = BorderStyle.None
         }
         pnlStats.Controls.Add(cardServer)
@@ -1244,7 +1497,7 @@ Public Class MainForm
         btnAdd = New Button() With {
             .Text = "+ Add Book",
             .Location = New Point(25, 8),
-            .Width = 110,
+            .Width = 105,
             .Height = 30,
             .BackColor = Color.FromArgb(46, 125, 50),
             .ForeColor = Color.White,
@@ -1257,9 +1510,9 @@ Public Class MainForm
         pnlGridActions.Controls.Add(btnAdd)
         
         btnEdit = New Button() With {
-            .Text = "✎ Edit Selected",
-            .Location = New Point(145, 8),
-            .Width = 120,
+            .Text = "✎ Edit",
+            .Location = New Point(136, 8),
+            .Width = 85,
             .Height = 30,
             .BackColor = Color.FromArgb(30, 136, 229),
             .ForeColor = Color.White,
@@ -1273,8 +1526,8 @@ Public Class MainForm
         
         btnDelete = New Button() With {
             .Text = "✖ Delete",
-            .Location = New Point(275, 8),
-            .Width = 90,
+            .Location = New Point(227, 8),
+            .Width = 85,
             .Height = 30,
             .BackColor = Color.FromArgb(211, 47, 47),
             .ForeColor = Color.White,
@@ -1286,10 +1539,55 @@ Public Class MainForm
         AddHandler btnDelete.Click, AddressOf btnDelete_Click
         pnlGridActions.Controls.Add(btnDelete)
 
+        btnOpenBook = New Button() With {
+            .Text = "📖 Open Book",
+            .Location = New Point(320, 8),
+            .Width = 120,
+            .Height = 30,
+            .BackColor = Color.FromArgb(13, 148, 136),
+            .ForeColor = Color.White,
+            .FlatStyle = FlatStyle.Flat,
+            .Font = New Font("Segoe UI Semibold", 9.0F, FontStyle.Bold),
+            .Cursor = Cursors.Hand
+        }
+        btnOpenBook.FlatAppearance.BorderSize = 0
+        AddHandler btnOpenBook.Click, AddressOf btnOpenBook_Click
+        pnlGridActions.Controls.Add(btnOpenBook)
+
+        btnOpenFolder = New Button() With {
+            .Text = "📂 Open Folder",
+            .Location = New Point(446, 8),
+            .Width = 122,
+            .Height = 30,
+            .BackColor = Color.FromArgb(71, 85, 105),
+            .ForeColor = Color.White,
+            .FlatStyle = FlatStyle.Flat,
+            .Font = New Font("Segoe UI Semibold", 9.0F, FontStyle.Bold),
+            .Cursor = Cursors.Hand
+        }
+        btnOpenFolder.FlatAppearance.BorderSize = 0
+        AddHandler btnOpenFolder.Click, AddressOf btnOpenFolder_Click
+        pnlGridActions.Controls.Add(btnOpenFolder)
+
+        btnScanPcEbooks = New Button() With {
+            .Text = "🔍 Scan PC eBooks & Update Links",
+            .Location = New Point(576, 8),
+            .Width = 225,
+            .Height = 30,
+            .BackColor = Color.FromArgb(124, 58, 237),
+            .ForeColor = Color.White,
+            .FlatStyle = FlatStyle.Flat,
+            .Font = New Font("Segoe UI Semibold", 9.0F, FontStyle.Bold),
+            .Cursor = Cursors.Hand
+        }
+        btnScanPcEbooks.FlatAppearance.BorderSize = 0
+        AddHandler btnScanPcEbooks.Click, AddressOf btnScanPcEbooks_Click
+        pnlGridActions.Controls.Add(btnScanPcEbooks)
+
         btnReadOnline = New Button() With {
-            .Text = "📖 Read Online",
-            .Location = New Point(375, 8),
-            .Width = 125,
+            .Text = "🌐 Web Link",
+            .Location = New Point(807, 8),
+            .Width = 105,
             .Height = 30,
             .BackColor = Color.FromArgb(16, 185, 129),
             .ForeColor = Color.White,
@@ -1309,7 +1607,6 @@ Public Class MainForm
         }
         pnlContent.Controls.Add(pnlGrid)
         
-        ' Ensure proper docking order inside pnlContent
         pnlHeader.BringToFront()
         pnlStats.BringToFront()
         pnlGridActions.BringToFront()
@@ -1333,7 +1630,6 @@ Public Class MainForm
         dgvBooks.RowTemplate.Height = 30
         dgvBooks.ColumnHeadersHeight = 32
         
-        ' Double buffer for smooth scrolling
         Try
             Dim dgvType = dgvBooks.GetType()
             Dim pi = dgvType.GetProperty("DoubleBuffered", System.Reflection.BindingFlags.Instance Or System.Reflection.BindingFlags.NonPublic)
@@ -1344,12 +1640,13 @@ Public Class MainForm
         End Try
         
         AddHandler dgvBooks.CellDoubleClick, AddressOf dgvBooks_CellDoubleClick
+        AddHandler dgvBooks.CellFormatting, AddressOf dgvBooks_CellFormatting
         pnlGrid.Controls.Add(dgvBooks)
         
         AddHandler Me.FormClosing, AddressOf MainForm_FormClosing
     End Sub
     
-    Private Sub LoadLibraries()
+    Public Sub LoadLibraries()
         cmbLibraries.Items.Clear()
         Try
             Using conn As New OleDbConnection(Program.connString)
@@ -1383,7 +1680,7 @@ Public Class MainForm
             Using conn As New OleDbConnection(Program.connString)
                 conn.Open()
                 Dim cmd As New OleDbCommand(
-                    "SELECT B.[ID], B.[Title], B.[Author], B.[Author2], B.[Author3], B.[Author4], B.[Author5], B.[Author6], B.[Author7], B.[Author8], B.[Author9], B.[Author10], B.[CoAuthors], B.[Pages], B.[PubYear], B.[Publisher], B.[ISBN], B.[CopyNum], B.[Series], B.[CoverPath], B.[BackPath], B.[Description], B.[Language], B.[Weight], B.[Dimensions], B.[LCCN], B.[OCLC], B.[Subjects], B.[AddedBy], B.[EditedBy], B.[ReadingUrl], B.[IsEBook], C.CategoryName AS [Book Category], B.CategoryID " &
+                    "SELECT B.[ID], B.[Title], B.[Author], B.[BookFormat] AS [Format], C.CategoryName AS [Book Category], B.[Genre], B.[LinkStatus] AS [Link Status], B.[FilePath], B.[FileHash], B.[FileSizeBytes], B.[ExternalUrl], B.[ReadingUrl], B.[IsEBook], B.[PubYear], B.[Pages], B.[ISBN], B.[Publisher], B.[Series], B.[CopyNum], B.[CoverPath], B.[BackPath], B.[Description], B.[Language], B.[Weight], B.[Dimensions], B.[LCCN], B.[OCLC], B.[Subjects], B.[AddedBy], B.[EditedBy], B.[Author2], B.[Author3], B.[Author4], B.[Author5], B.[Author6], B.[Author7], B.[Author8], B.[Author9], B.[Author10], B.[CoAuthors], B.CategoryID " &
                     "FROM Books AS B LEFT JOIN BookCategories AS C ON B.CategoryID = C.CatID " &
                     "WHERE B.LibraryName = ? ORDER BY B.ID DESC", conn)
                 cmd.Parameters.AddWithValue("?", Program.currentLibrary)
@@ -1391,60 +1688,76 @@ Public Class MainForm
                 Dim adapter As New OleDbDataAdapter(cmd)
                 Dim dt As New DataTable()
                 adapter.Fill(dt)
+
+                ' Ensure Format and Category fallback from Genre if CategoryID was not joined
+                For Each r As DataRow In dt.Rows
+                    If r.IsNull("Format") OrElse String.IsNullOrEmpty(r("Format").ToString()) Then
+                        r("Format") = "Physical"
+                    End If
+                    If (r.IsNull("Book Category") OrElse String.IsNullOrEmpty(r("Book Category").ToString())) AndAlso Not r.IsNull("Genre") Then
+                        r("Book Category") = r("Genre").ToString()
+                    End If
+                    If Not r.IsNull("FilePath") AndAlso Not String.IsNullOrEmpty(r("FilePath").ToString()) Then
+                        Dim fp As String = r("FilePath").ToString()
+                        If File.Exists(fp) Then
+                            r("Link Status") = "Linked"
+                        Else
+                            r("Link Status") = "Broken Link"
+                        End If
+                    ElseIf r("Format").ToString().Equals("Physical", StringComparison.OrdinalIgnoreCase) Then
+                        r("Link Status") = "Physical"
+                    End If
+                Next
+
                 bsBooks.DataSource = dt
                 dgvBooks.DataSource = bsBooks
             End Using
             
-            ' Apply some formatting to the DataGridView
-            dgvBooks.Columns("CategoryID").Visible = False
-            dgvBooks.Columns("CoverPath").Visible = False
-            dgvBooks.Columns("BackPath").Visible = False
-            dgvBooks.Columns("Description").Visible = False
-            dgvBooks.Columns("AddedBy").Visible = False
-            dgvBooks.Columns("EditedBy").Visible = False
-            dgvBooks.Columns("Subjects").Visible = False
-            dgvBooks.Columns("LCCN").Visible = False
-            dgvBooks.Columns("OCLC").Visible = False
-            dgvBooks.Columns("Weight").Visible = False
-            dgvBooks.Columns("Dimensions").Visible = False
-            dgvBooks.Columns("Language").Visible = False
-            If dgvBooks.Columns.Contains("ReadingUrl") Then dgvBooks.Columns("ReadingUrl").Visible = False
-            If dgvBooks.Columns.Contains("IsEBook") Then dgvBooks.Columns("IsEBook").Visible = False
-            
-            ' Hide the extra author fields to keep the grid extremely clean
-            For i As Integer = 2 To 10
-                dgvBooks.Columns("Author" & i).Visible = False
+            ' Hide internal columns
+            Dim hiddenCols As String() = {
+                "CategoryID", "Genre", "CoverPath", "BackPath", "Description", "AddedBy", "EditedBy",
+                "Subjects", "LCCN", "OCLC", "Weight", "Dimensions", "Language", "ReadingUrl", "IsEBook",
+                "FileHash", "FileSizeBytes", "ExternalUrl", "CoAuthors", "CopyNum", "Series", "Publisher",
+                "Author2", "Author3", "Author4", "Author5", "Author6", "Author7", "Author8", "Author9", "Author10"
+            }
+            For Each hc In hiddenCols
+                If dgvBooks.Columns.Contains(hc) Then dgvBooks.Columns(hc).Visible = False
             Next
-            dgvBooks.Columns("CoAuthors").Visible = False
-            dgvBooks.Columns("CopyNum").Visible = False
-            dgvBooks.Columns("Series").Visible = False
-            dgvBooks.Columns("Publisher").Visible = False
             
-            ' Auto-resize key columns to fill space beautifully by default
-            dgvBooks.Columns("Title").AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill
-            dgvBooks.Columns("Author").Width = 150
-            dgvBooks.Columns("Book Category").Width = 120
-            dgvBooks.Columns("ISBN").Width = 120
+            If dgvBooks.Columns.Contains("Title") Then dgvBooks.Columns("Title").AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill
+            If dgvBooks.Columns.Contains("Format") Then dgvBooks.Columns("Format").Width = 80
+            If dgvBooks.Columns.Contains("Author") Then dgvBooks.Columns("Author").Width = 150
+            If dgvBooks.Columns.Contains("Book Category") Then dgvBooks.Columns("Book Category").Width = 125
+            If dgvBooks.Columns.Contains("Link Status") Then dgvBooks.Columns("Link Status").Width = 100
+            If dgvBooks.Columns.Contains("FilePath") Then
+                dgvBooks.Columns("FilePath").HeaderText = "Local PC File Link"
+                dgvBooks.Columns("FilePath").Width = 200
+            End If
+            If dgvBooks.Columns.Contains("ISBN") Then dgvBooks.Columns("ISBN").Width = 110
             
-            ' Ensure grid layout file settings are loaded if any (overrides defaults)
             LoadGridLayout()
+            ApplyCatalogFilters(Nothing, EventArgs.Empty)
             
             For Each row As DataGridViewRow In dgvBooks.Rows
                 row.Height = If(Program.TouchMode, 50, 30)
             Next
             
             ' Update Stats Cards
-            Dim totalBooksCount = dgvBooks.Rows.Count
-            lblCardBooksVal.Text = totalBooksCount.ToString()
-            
             Dim dtBooks = CType(bsBooks.DataSource, DataTable)
             Dim cats As New HashSet(Of String)()
+            Dim ebookCount As Integer = 0
             For Each row As DataRow In dtBooks.Rows
                 If Not row.IsNull("Book Category") Then
                     Dim catName = row("Book Category").ToString().Trim()
                     If catName <> "" Then cats.Add(catName)
                 End If
+                Dim fmt As String = If(row.IsNull("Format"), "Physical", row("Format").ToString())
+                If Not fmt.Equals("Physical", StringComparison.OrdinalIgnoreCase) Then
+                    ebookCount += 1
+                End If
             Next
+            lblCardBooksVal.Text = dgvBooks.Rows.Count.ToString()
+            lblCardEbooksVal.Text = ebookCount.ToString()
             lblCardCatVal.Text = cats.Count.ToString()
             
             If Program.listener IsNot Nothing AndAlso Program.listener.IsListening Then
@@ -1459,17 +1772,62 @@ Public Class MainForm
             MessageBox.Show("Error loading books: " & ex.Message)
         End Try
     End Sub
-    
-    Private Sub txtSearch_TextChanged(sender As Object, e As EventArgs)
-        Dim filterText As String = txtSearch.Text.Trim().Replace("'", "''")
-        If String.IsNullOrEmpty(filterText) Then
-            bsBooks.Filter = ""
-        Else
-            bsBooks.Filter = String.Format("[Title] LIKE '%{0}%' OR [Author] LIKE '%{0}%' OR [ISBN] LIKE '%{0}%'", filterText)
+
+    Private Sub dgvBooks_CellFormatting(sender As Object, e As DataGridViewCellFormattingEventArgs)
+        If e.RowIndex < 0 OrElse e.Value Is Nothing Then Return
+        Dim colName As String = dgvBooks.Columns(e.ColumnIndex).Name
+        If colName = "Format" Then
+            Dim fmt As String = e.Value.ToString().ToUpper()
+            If fmt = "PDF" Then
+                e.CellStyle.BackColor = Color.FromArgb(254, 226, 226)
+                e.CellStyle.ForeColor = Color.FromArgb(153, 27, 27)
+                e.CellStyle.Font = New Font("Segoe UI Semibold", 8.5F, FontStyle.Bold)
+            ElseIf fmt = "EPUB" Then
+                e.CellStyle.BackColor = Color.FromArgb(209, 250, 229)
+                e.CellStyle.ForeColor = Color.FromArgb(6, 95, 70)
+                e.CellStyle.Font = New Font("Segoe UI Semibold", 8.5F, FontStyle.Bold)
+            ElseIf fmt = "MOBI" OrElse fmt = "AZW3" OrElse fmt = "DJVU" Then
+                e.CellStyle.BackColor = Color.FromArgb(219, 234, 254)
+                e.CellStyle.ForeColor = Color.FromArgb(30, 64, 175)
+                e.CellStyle.Font = New Font("Segoe UI Semibold", 8.5F, FontStyle.Bold)
+            End If
+        ElseIf colName = "Link Status" Then
+            Dim st As String = e.Value.ToString()
+            If st = "Linked" Then
+                e.CellStyle.ForeColor = Color.FromArgb(22, 101, 52)
+                e.CellStyle.Font = New Font("Segoe UI Semibold", 8.5F, FontStyle.Bold)
+            ElseIf st.Contains("Broken") Then
+                e.CellStyle.BackColor = Color.FromArgb(254, 242, 242)
+                e.CellStyle.ForeColor = Color.FromArgb(185, 28, 28)
+                e.CellStyle.Font = New Font("Segoe UI Semibold", 8.5F, FontStyle.Bold)
+            End If
         End If
-        
-        ' Re-update books count dynamically
-        lblCardBooksVal.Text = dgvBooks.Rows.Count.ToString()
+    End Sub
+    
+    Private Sub ApplyCatalogFilters(sender As Object, e As EventArgs)
+        If bsBooks.DataSource Is Nothing Then Return
+        Dim conditions As New List(Of String)()
+
+        Dim filterText As String = If(txtSearch IsNot Nothing, txtSearch.Text.Trim().Replace("'", "''"), "")
+        If Not String.IsNullOrEmpty(filterText) Then
+            conditions.Add(String.Format("([Title] LIKE '%{0}%' OR [Author] LIKE '%{0}%' OR [ISBN] LIKE '%{0}%' OR [Book Category] LIKE '%{0}%' OR [FilePath] LIKE '%{0}%')", filterText))
+        End If
+
+        If cmbFormatFilter IsNot Nothing AndAlso cmbFormatFilter.SelectedItem IsNot Nothing Then
+            Dim fmtSel As String = cmbFormatFilter.SelectedItem.ToString()
+            If fmtSel = "All eBooks" Then
+                conditions.Add("[Format] <> 'Physical'")
+            ElseIf fmtSel = "Broken Links" Then
+                conditions.Add("[Link Status] = 'Broken Link'")
+            ElseIf fmtSel <> "All Formats" Then
+                conditions.Add(String.Format("[Format] = '{0}'", fmtSel.Replace("'", "''")))
+            End If
+        End If
+
+        bsBooks.Filter = String.Join(" AND ", conditions.ToArray())
+        If lblCardBooksVal IsNot Nothing Then
+            lblCardBooksVal.Text = dgvBooks.Rows.Count.ToString()
+        End If
     End Sub
     
     Private Sub btnAdd_Click(sender As Object, e As EventArgs)
@@ -1499,6 +1857,15 @@ Public Class MainForm
     
     Private Sub dgvBooks_CellDoubleClick(sender As Object, e As DataGridViewCellEventArgs)
         If e.RowIndex >= 0 Then
+            Dim row = CType(dgvBooks.Rows(e.RowIndex).DataBoundItem, DataRowView).Row
+            Dim fp As String = If(row.Table.Columns.Contains("FilePath") AndAlso Not row.IsNull("FilePath"), row("FilePath").ToString().Trim(), "")
+            If Not String.IsNullOrEmpty(fp) AndAlso File.Exists(fp) Then
+                Try
+                    Process.Start(fp)
+                    Return
+                Catch
+                End Try
+            End If
             Dim bookId As Integer = Convert.ToInt32(dgvBooks.Rows(e.RowIndex).Cells("ID").Value)
             Using editor As New BookEditorForm(bookId)
                 If editor.ShowDialog() = DialogResult.OK Then
@@ -1507,7 +1874,88 @@ Public Class MainForm
             End Using
         End If
     End Sub
-    
+
+    Private Sub btnOpenBook_Click(sender As Object, e As EventArgs)
+        If dgvBooks.SelectedRows.Count = 0 Then
+            MessageBox.Show("Please select a book from the list first.", "Open Book", MessageBoxButtons.OK, MessageBoxIcon.Information)
+            Return
+        End If
+        Try
+            Dim row = CType(dgvBooks.SelectedRows(0).DataBoundItem, DataRowView).Row
+            Dim fp As String = If(row.Table.Columns.Contains("FilePath") AndAlso Not row.IsNull("FilePath"), row("FilePath").ToString().Trim(), "")
+            If Not String.IsNullOrEmpty(fp) Then
+                If File.Exists(fp) Then
+                    Process.Start(fp)
+                    Return
+                Else
+                    If MessageBox.Show("The linked local file could not be found at:" & vbCrLf & fp & vbCrLf & vbCrLf & "Would you like to locate the moved file or run the PC eBook Scanner to auto-relink it?", "Broken Local Link", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) = DialogResult.Yes Then
+                        Using ofd As New OpenFileDialog()
+                            ofd.Title = "Relocate eBook File for '" & row("Title").ToString() & "'"
+                            ofd.Filter = "eBook Files (*.pdf;*.epub;*.mobi;*.azw3;*.djvu)|*.pdf;*.epub;*.mobi;*.azw3;*.djvu|All Files (*.*)|*.*"
+                            If ofd.ShowDialog() = DialogResult.OK Then
+                                Dim newPath As String = ofd.FileName
+                                Dim newHash As String = Program.ComputeFastFileHash(newPath)
+                                Dim newSize As Long = (New FileInfo(newPath)).Length
+                                Using conn As New OleDbConnection(Program.connString)
+                                    conn.Open()
+                                    Using cmdU As New OleDbCommand("UPDATE Books SET FilePath = ?, FileHash = ?, FileSizeBytes = ?, LinkStatus = 'Linked' WHERE ID = ?", conn)
+                                        cmdU.Parameters.AddWithValue("?", newPath)
+                                        cmdU.Parameters.AddWithValue("?", newHash)
+                                        cmdU.Parameters.AddWithValue("?", CInt(Math.Min(newSize, Integer.MaxValue)))
+                                        cmdU.Parameters.AddWithValue("?", Convert.ToInt32(row("ID")))
+                                        cmdU.ExecuteNonQuery()
+                                    End Using
+                                End Using
+                                LoadBooks()
+                                Process.Start(newPath)
+                            End If
+                        End Using
+                    End If
+                    Return
+                End If
+            End If
+
+            ' Fallback to ExternalUrl or ReadingUrl
+            btnReadOnline_Click(sender, e)
+        Catch ex As Exception
+            MessageBox.Show("Could not open book: " & ex.Message, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error)
+        End Try
+    End Sub
+
+    Private Sub btnOpenFolder_Click(sender As Object, e As EventArgs)
+        If dgvBooks.SelectedRows.Count = 0 Then
+            MessageBox.Show("Please select a digital book from the list first.", "Open File Location", MessageBoxButtons.OK, MessageBoxIcon.Information)
+            Return
+        End If
+        Try
+            Dim row = CType(dgvBooks.SelectedRows(0).DataBoundItem, DataRowView).Row
+            Dim fp As String = If(row.Table.Columns.Contains("FilePath") AndAlso Not row.IsNull("FilePath"), row("FilePath").ToString().Trim(), "")
+            If String.IsNullOrEmpty(fp) Then
+                MessageBox.Show("This book record does not have a local PC file path linked.", "No Local File Linked", MessageBoxButtons.OK, MessageBoxIcon.Information)
+                Return
+            End If
+            If File.Exists(fp) Then
+                Process.Start("explorer.exe", "/select,""" & fp & """")
+            Else
+                Dim dir As String = Path.GetDirectoryName(fp)
+                If Not String.IsNullOrEmpty(dir) AndAlso Directory.Exists(dir) Then
+                    Process.Start("explorer.exe", """" & dir & """")
+                Else
+                    MessageBox.Show("The local file and its parent directory no longer exist:" & vbCrLf & fp, "Broken Link", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+                End If
+            End If
+        Catch ex As Exception
+            MessageBox.Show("Could not open file location: " & ex.Message, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error)
+        End Try
+    End Sub
+
+    Private Sub btnScanPcEbooks_Click(sender As Object, e As EventArgs)
+        Using scannerDlg As New EbookScannerForm(Me)
+            scannerDlg.ShowDialog()
+            LoadLibraries()
+            LoadBooks()
+        End Using
+    End Sub
     
     Private Sub btnReadOnline_Click(sender As Object, e As EventArgs)
         If dgvBooks.SelectedRows.Count = 0 Then
@@ -1517,7 +1965,10 @@ Public Class MainForm
         Try
             Dim row = CType(dgvBooks.SelectedRows(0).DataBoundItem, DataRowView).Row
             Dim url As String = ""
-            If row.Table.Columns.Contains("ReadingUrl") AndAlso Not row.IsNull("ReadingUrl") Then
+            If row.Table.Columns.Contains("ExternalUrl") AndAlso Not row.IsNull("ExternalUrl") Then
+                url = row("ExternalUrl").ToString().Trim()
+            End If
+            If String.IsNullOrEmpty(url) AndAlso row.Table.Columns.Contains("ReadingUrl") AndAlso Not row.IsNull("ReadingUrl") Then
                 url = row("ReadingUrl").ToString().Trim()
             End If
             If String.IsNullOrEmpty(url) Then
@@ -1542,7 +1993,7 @@ Public Class MainForm
         End If
         Dim bookId As Integer = Convert.ToInt32(dgvBooks.SelectedRows(0).Cells("ID").Value)
         Dim title As String = dgvBooks.SelectedRows(0).Cells("Title").Value.ToString()
-        If MessageBox.Show(String.Format("Are you sure you want to delete '{0}'?", title), "Confirm Delete", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) = DialogResult.Yes Then
+        If MessageBox.Show(String.Format("Are you sure you want to delete '{0}' from the library catalog? (Your local file on disk will not be deleted.)", title), "Confirm Delete", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) = DialogResult.Yes Then
             Try
                 Using conn As New OleDbConnection(Program.connString)
                     conn.Open()
@@ -1597,27 +2048,18 @@ Public Class MainForm
 
     Private Sub ApplyTouchMode()
         If btnSidebarTouch Is Nothing Then Return
+        Dim actionButtons() As Button = {btnAdd, btnEdit, btnDelete, btnOpenBook, btnOpenFolder, btnScanPcEbooks, btnReadOnline}
         If Program.TouchMode Then
             btnSidebarTouch.Text = "  🖐️ Touch UI: ON"
             btnSidebarTouch.BackColor = Color.FromArgb(2, 119, 189)
             btnSidebarTouch.ForeColor = Color.White
             pnlGridActions.Height = 56
-            btnAdd.Height = 42
-            btnAdd.Width = 135
-            btnAdd.Font = New Font("Segoe UI Semibold", 10.5F, FontStyle.Bold)
-            btnEdit.Height = 42
-            btnEdit.Width = 145
-            btnEdit.Font = New Font("Segoe UI Semibold", 10.5F, FontStyle.Bold)
-            btnEdit.Location = New Point(170, 7)
-            btnDelete.Height = 42
-            btnDelete.Width = 110
-            btnDelete.Font = New Font("Segoe UI Semibold", 10.5F, FontStyle.Bold)
-            btnDelete.Location = New Point(315, 7)
-            btnReadOnline.Height = 42
-            btnReadOnline.Width = 150
-            btnReadOnline.Font = New Font("Segoe UI Semibold", 10.5F, FontStyle.Bold)
-            btnReadOnline.Location = New Point(435, 7)
-
+            For Each b As Button In actionButtons
+                If b IsNot Nothing Then
+                    b.Height = 40
+                    b.Top = 8
+                End If
+            Next
             dgvBooks.RowTemplate.Height = 50
             dgvBooks.ColumnHeadersHeight = 44
             dgvBooks.DefaultCellStyle.Font = New Font("Segoe UI", 11.5F)
@@ -1630,22 +2072,12 @@ Public Class MainForm
             btnSidebarTouch.BackColor = Color.FromArgb(48, 58, 73)
             btnSidebarTouch.ForeColor = Color.White
             pnlGridActions.Height = 45
-            btnAdd.Height = 30
-            btnAdd.Width = 110
-            btnAdd.Font = New Font("Segoe UI Semibold", 9.0F, FontStyle.Bold)
-            btnEdit.Height = 30
-            btnEdit.Width = 120
-            btnEdit.Font = New Font("Segoe UI Semibold", 9.0F, FontStyle.Bold)
-            btnEdit.Location = New Point(145, 8)
-            btnDelete.Height = 30
-            btnDelete.Width = 90
-            btnDelete.Font = New Font("Segoe UI Semibold", 9.0F, FontStyle.Bold)
-            btnDelete.Location = New Point(275, 8)
-            btnReadOnline.Height = 30
-            btnReadOnline.Width = 125
-            btnReadOnline.Font = New Font("Segoe UI Semibold", 9.0F, FontStyle.Bold)
-            btnReadOnline.Location = New Point(375, 8)
-
+            For Each b As Button In actionButtons
+                If b IsNot Nothing Then
+                    b.Height = 30
+                    b.Top = 8
+                End If
+            Next
             dgvBooks.RowTemplate.Height = 30
             dgvBooks.ColumnHeadersHeight = 32
             dgvBooks.DefaultCellStyle.Font = New Font("Segoe UI", 9.5F)
@@ -1707,7 +2139,7 @@ Public Class MainForm
                     If w >= 800 AndAlso h >= 500 Then
                         Me.Size = New Size(w, h)
                     Else
-                        Me.Size = New Size(1000, 650)
+                        Me.Size = New Size(1180, 700)
                     End If
                 End If
             End If
@@ -1754,16 +2186,1912 @@ Public Class CategoryItem
         Return CategoryName
     End Function
 End Class
+' ======================================================================
+' CLASS: EbookScannerForm
+' Description: PC eBook Scanner & Local Digital Library Link Manager
+' Supports multi-folder & full-drive scanning for .pdf, .epub, .mobi, .azw3, .djvu,
+' smart noise filtering, SHA-256 auto-relinking, hybrid metadata/AI categorization,
+' optional central folder copy/move, and Supabase Cloud synchronization.
+' ======================================================================
+Public Class EbookScannerForm
+    Inherits Form
+    Private _parentForm As MainForm
+
+    ' Left Configuration Panel Controls
+    Private lstFolders As ListBox
+    Private btnAddFolder As Button
+    Private btnRemoveFolder As Button
+    Private btnAddDefaultFolders As Button
+    Private chkScanAllDrives As CheckBox
+
+    Private chkPdf As CheckBox
+    Private chkEpub As CheckBox
+    Private chkMobi As CheckBox
+    Private chkAzw3 As CheckBox
+    Private chkDjvu As CheckBox
+
+    Private numMinSizeKb As NumericUpDown
+    Private txtExcludeKeywords As TextBox
+    Private cmbTargetLibrary As ComboBox
+    Private chkConsolidateFiles As CheckBox
+    Private cmbConsolidateMode As ComboBox
+    Private chkSyncSupabase As CheckBox
+
+    ' Top Action Bar Controls
+    Private btnStartScan As Button
+    Private btnVerifyExistingLinks As Button
+    Private btnAiEnrichSelected As Button
+    Private lblScanSummary As Label
+    Private pbScan As ProgressBar
+
+    ' Main Interactive Preview Grid
+    Private dgvPreview As DataGridView
+    Private dtPreview As DataTable
+
+    ' Footer Controls
+    Private btnSelectAllNew As Button
+    Private btnUnselectAll As Button
+    Private btnOpenSelectedPreview As Button
+    Private btnOpenFolderPreview As Button
+    Private btnCopySelectedToFolder As Button
+    Private btnImportSelected As Button
+    Private btnClose As Button
+
+    Public Sub New(parent As MainForm)
+        _parentForm = parent
+        InitializeComponent()
+        LoadSavedFoldersAndLibraries()
+        ThemeManager.ApplyTheme(Me)
+    End Sub
+
+    Private Sub InitializeComponent()
+        Me.Text = "PC eBook Scanner & Digital Library Link Manager"
+        Me.Size = New Size(1160, 720)
+        Me.MinimumSize = New Size(980, 620)
+        Me.StartPosition = FormStartPosition.CenterParent
+        Me.Font = New Font("Segoe UI", Program.BaseFontSize)
+
+        ' Top Action Header
+        Dim pnlTop As New Panel() With {
+            .Name = "pnlTopBanner",
+            .Dock = DockStyle.Top,
+            .Height = 68,
+            .BackColor = Color.FromArgb(30, 41, 59),
+            .Padding = New Padding(16, 10, 16, 10)
+        }
+        Me.Controls.Add(pnlTop)
+
+        Dim lblHeader As New Label() With {
+            .Text = "🔍 PC eBook Scanner & Link Updater",
+            .ForeColor = Color.White,
+            .Font = New Font("Segoe UI Semibold", 13.0F, FontStyle.Bold),
+            .Location = New Point(16, 10),
+            .AutoSize = True
+        }
+        pnlTop.Controls.Add(lblHeader)
+
+        lblScanSummary = New Label() With {
+            .Text = "Select folders or drives on the left, then click 'Scan PC for eBooks' or 'Verify Existing Library Links'.",
+            .ForeColor = Color.FromArgb(148, 163, 184),
+            .Font = New Font("Segoe UI", 8.5F),
+            .Location = New Point(18, 38),
+            .AutoSize = True
+        }
+        pnlTop.Controls.Add(lblScanSummary)
+
+        btnStartScan = New Button() With {
+            .Text = "🚀 Scan PC for eBooks",
+            .Location = New Point(560, 16),
+            .Width = 175,
+            .Height = 36,
+            .BackColor = Color.FromArgb(37, 99, 235),
+            .ForeColor = Color.White,
+            .FlatStyle = FlatStyle.Flat,
+            .Font = New Font("Segoe UI Semibold", 9.5F, FontStyle.Bold),
+            .Cursor = Cursors.Hand
+        }
+        btnStartScan.FlatAppearance.BorderSize = 0
+        AddHandler btnStartScan.Click, AddressOf btnStartScan_Click
+        pnlTop.Controls.Add(btnStartScan)
+
+        btnVerifyExistingLinks = New Button() With {
+            .Text = "🔗 Verify & Heal Library Links",
+            .Location = New Point(745, 16),
+            .Width = 200,
+            .Height = 36,
+            .BackColor = Color.FromArgb(13, 148, 136),
+            .ForeColor = Color.White,
+            .FlatStyle = FlatStyle.Flat,
+            .Font = New Font("Segoe UI Semibold", 9.0F, FontStyle.Bold),
+            .Cursor = Cursors.Hand
+        }
+        btnVerifyExistingLinks.FlatAppearance.BorderSize = 0
+        AddHandler btnVerifyExistingLinks.Click, AddressOf btnVerifyExistingLinks_Click
+        pnlTop.Controls.Add(btnVerifyExistingLinks)
+
+        btnAiEnrichSelected = New Button() With {
+            .Text = "✨ Enrich & Categorize (Online/AI)",
+            .Location = New Point(955, 16),
+            .Width = 180,
+            .Height = 36,
+            .BackColor = Color.FromArgb(124, 58, 237),
+            .ForeColor = Color.White,
+            .FlatStyle = FlatStyle.Flat,
+            .Font = New Font("Segoe UI Semibold", 8.5F, FontStyle.Bold),
+            .Cursor = Cursors.Hand
+        }
+        btnAiEnrichSelected.FlatAppearance.BorderSize = 0
+        AddHandler btnAiEnrichSelected.Click, AddressOf btnAiEnrichSelected_Click
+        pnlTop.Controls.Add(btnAiEnrichSelected)
+
+        ' Left Settings Sidebar
+        Dim pnlLeft As New Panel() With {
+            .Dock = DockStyle.Left,
+            .Width = 295,
+            .Padding = New Padding(12),
+            .BorderStyle = BorderStyle.FixedSingle
+        }
+        Me.Controls.Add(pnlLeft)
+
+        Dim lblFolders As New Label() With {
+            .Text = "1. FOLDERS TO SCAN",
+            .Font = New Font("Segoe UI Semibold", 8.5F, FontStyle.Bold),
+            .Location = New Point(12, 10),
+            .AutoSize = True
+        }
+        pnlLeft.Controls.Add(lblFolders)
+
+        lstFolders = New ListBox() With {
+            .Location = New Point(12, 30),
+            .Width = 268,
+            .Height = 110,
+            .HorizontalScrollbar = True
+        }
+        pnlLeft.Controls.Add(lstFolders)
+
+        btnAddFolder = New Button() With {
+            .Text = "➕ Add Folder...",
+            .Location = New Point(12, 144),
+            .Width = 100,
+            .Height = 27,
+            .FlatStyle = FlatStyle.Flat,
+            .BackColor = Color.FromArgb(46, 125, 50),
+            .ForeColor = Color.White,
+            .Font = New Font("Segoe UI", 8.0F, FontStyle.Bold)
+        }
+        btnAddFolder.FlatAppearance.BorderSize = 0
+        AddHandler btnAddFolder.Click, AddressOf btnAddFolder_Click
+        pnlLeft.Controls.Add(btnAddFolder)
+
+        btnRemoveFolder = New Button() With {
+            .Text = "✖ Remove",
+            .Location = New Point(116, 144),
+            .Width = 75,
+            .Height = 27,
+            .FlatStyle = FlatStyle.Flat,
+            .BackColor = Color.FromArgb(198, 40, 40),
+            .ForeColor = Color.White,
+            .Font = New Font("Segoe UI", 8.0F, FontStyle.Bold)
+        }
+        btnRemoveFolder.FlatAppearance.BorderSize = 0
+        AddHandler btnRemoveFolder.Click, AddressOf btnRemoveFolder_Click
+        pnlLeft.Controls.Add(btnRemoveFolder)
+
+        btnAddDefaultFolders = New Button() With {
+            .Text = "↺ Defaults",
+            .Location = New Point(195, 144),
+            .Width = 85,
+            .Height = 27,
+            .FlatStyle = FlatStyle.Flat,
+            .BackColor = Color.FromArgb(100, 116, 139),
+            .ForeColor = Color.White,
+            .Font = New Font("Segoe UI", 8.0F, FontStyle.Bold)
+        }
+        btnAddDefaultFolders.FlatAppearance.BorderSize = 0
+        AddHandler btnAddDefaultFolders.Click, AddressOf btnAddDefaultFolders_Click
+        pnlLeft.Controls.Add(btnAddDefaultFolders)
+
+        chkScanAllDrives = New CheckBox() With {
+            .Text = "Scan all local drives (skip Windows/System)",
+            .Location = New Point(12, 176),
+            .Width = 270,
+            .Font = New Font("Segoe UI", 8.5F)
+        }
+        pnlLeft.Controls.Add(chkScanAllDrives)
+
+        ' Formats Section
+        Dim lblFormats As New Label() With {
+            .Text = "2. E-BOOK FORMATS",
+            .Font = New Font("Segoe UI Semibold", 8.5F, FontStyle.Bold),
+            .Location = New Point(12, 206),
+            .AutoSize = True
+        }
+        pnlLeft.Controls.Add(lblFormats)
+
+        chkPdf = New CheckBox() With {.Text = "PDF (.pdf)", .Checked = True, .Location = New Point(14, 226), .Width = 90}
+        chkEpub = New CheckBox() With {.Text = "EPUB (.epub)", .Checked = True, .Location = New Point(108, 226), .Width = 105}
+        chkMobi = New CheckBox() With {.Text = "MOBI (.mobi)", .Checked = True, .Location = New Point(14, 250), .Width = 95}
+        chkAzw3 = New CheckBox() With {.Text = "AZW3 (.azw3)", .Checked = True, .Location = New Point(108, 250), .Width = 105}
+        chkDjvu = New CheckBox() With {.Text = "DJVU (.djvu)", .Checked = True, .Location = New Point(214, 226), .Width = 75}
+        pnlLeft.Controls.AddRange(New Control() {chkPdf, chkEpub, chkMobi, chkAzw3, chkDjvu})
+
+        ' Smart Filter Rules
+        Dim lblFilters As New Label() With {
+            .Text = "3. SMART NOISE FILTERS",
+            .Font = New Font("Segoe UI Semibold", 8.5F, FontStyle.Bold),
+            .Location = New Point(12, 282),
+            .AutoSize = True
+        }
+        pnlLeft.Controls.Add(lblFilters)
+
+        Dim lblMinSize As New Label() With {
+            .Text = "Min File Size (KB):",
+            .Location = New Point(12, 306),
+            .AutoSize = True
+        }
+        pnlLeft.Controls.Add(lblMinSize)
+
+        numMinSizeKb = New NumericUpDown() With {
+            .Location = New Point(140, 303),
+            .Width = 100,
+            .Minimum = 0,
+            .Maximum = 500000,
+            .Value = 150,
+            .Increment = 50
+        }
+        pnlLeft.Controls.Add(numMinSizeKb)
+
+        Dim lblExclude As New Label() With {
+            .Text = "Skip filenames containing (comma-sep):",
+            .Location = New Point(12, 334),
+            .AutoSize = True
+        }
+        pnlLeft.Controls.Add(lblExclude)
+
+        txtExcludeKeywords = New TextBox() With {
+            .Text = "invoice, receipt, statement, syllabus, payslip, setup, install, manual_driver",
+            .Location = New Point(12, 354),
+            .Width = 268
+        }
+        pnlLeft.Controls.Add(txtExcludeKeywords)
+
+        ' Target Library & File Management
+        Dim lblTarget As New Label() With {
+            .Text = "4. LIBRARY & FILE HANDLING",
+            .Font = New Font("Segoe UI Semibold", 8.5F, FontStyle.Bold),
+            .Location = New Point(12, 390),
+            .AutoSize = True
+        }
+        pnlLeft.Controls.Add(lblTarget)
+
+        Dim lblTargetLib As New Label() With {
+            .Text = "Import into Library:",
+            .Location = New Point(12, 412),
+            .AutoSize = True
+        }
+        pnlLeft.Controls.Add(lblTargetLib)
+
+        cmbTargetLibrary = New ComboBox() With {
+            .Location = New Point(12, 432),
+            .Width = 268,
+            .DropDownStyle = ComboBoxStyle.DropDown
+        }
+        pnlLeft.Controls.Add(cmbTargetLibrary)
+
+        chkConsolidateFiles = New CheckBox() With {
+            .Text = "Consolidate files into central eBooks folder",
+            .Location = New Point(12, 464),
+            .Width = 270,
+            .Checked = False
+        }
+        AddHandler chkConsolidateFiles.CheckedChanged, Sub() cmbConsolidateMode.Enabled = chkConsolidateFiles.Checked
+        pnlLeft.Controls.Add(chkConsolidateFiles)
+
+        cmbConsolidateMode = New ComboBox() With {
+            .Location = New Point(12, 488),
+            .Width = 268,
+            .DropDownStyle = ComboBoxStyle.DropDownList,
+            .Enabled = False
+        }
+        cmbConsolidateMode.Items.AddRange(New String() {"Copy files to My K Library\eBooks\<Category>", "Move files to My K Library\eBooks\<Category>"})
+        cmbConsolidateMode.SelectedIndex = 0
+        pnlLeft.Controls.Add(cmbConsolidateMode)
+
+        chkSyncSupabase = New CheckBox() With {
+            .Text = "Sync imported records to Supabase Cloud",
+            .Location = New Point(12, 522),
+            .Width = 270,
+            .Checked = True
+        }
+        pnlLeft.Controls.Add(chkSyncSupabase)
+
+        pbScan = New ProgressBar() With {
+            .Location = New Point(12, 555),
+            .Width = 268,
+            .Height = 18,
+            .Style = ProgressBarStyle.Continuous
+        }
+        pnlLeft.Controls.Add(pbScan)
+
+        ' Footer Bar
+        Dim pnlFooter As New Panel() With {
+            .Dock = DockStyle.Bottom,
+            .Height = 52,
+            .Width = 1144,
+            .BackColor = Color.FromArgb(241, 245, 249),
+            .Padding = New Padding(12, 8, 12, 8)
+        }
+        Me.Controls.Add(pnlFooter)
+
+        btnSelectAllNew = New Button() With {
+            .Text = "☑ Check New",
+            .Location = New Point(10, 10),
+            .Width = 105,
+            .Height = 32,
+            .FlatStyle = FlatStyle.Flat,
+            .BackColor = Color.FromArgb(71, 85, 105),
+            .ForeColor = Color.White
+        }
+        btnSelectAllNew.FlatAppearance.BorderSize = 0
+        AddHandler btnSelectAllNew.Click, AddressOf btnSelectAllNew_Click
+        pnlFooter.Controls.Add(btnSelectAllNew)
+
+        btnUnselectAll = New Button() With {
+            .Text = "☐ Uncheck",
+            .Location = New Point(120, 10),
+            .Width = 90,
+            .Height = 32,
+            .FlatStyle = FlatStyle.Flat,
+            .BackColor = Color.FromArgb(100, 116, 139),
+            .ForeColor = Color.White
+        }
+        btnUnselectAll.FlatAppearance.BorderSize = 0
+        AddHandler btnUnselectAll.Click, AddressOf btnUnselectAll_Click
+        pnlFooter.Controls.Add(btnUnselectAll)
+
+        btnOpenSelectedPreview = New Button() With {
+            .Text = "📖 Open File",
+            .Location = New Point(215, 10),
+            .Width = 105,
+            .Height = 32,
+            .FlatStyle = FlatStyle.Flat,
+            .BackColor = Color.FromArgb(13, 148, 136),
+            .ForeColor = Color.White
+        }
+        btnOpenSelectedPreview.FlatAppearance.BorderSize = 0
+        AddHandler btnOpenSelectedPreview.Click, AddressOf btnOpenSelectedPreview_Click
+        pnlFooter.Controls.Add(btnOpenSelectedPreview)
+
+        btnOpenFolderPreview = New Button() With {
+            .Text = "📂 Explorer",
+            .Location = New Point(325, 10),
+            .Width = 100,
+            .Height = 32,
+            .FlatStyle = FlatStyle.Flat,
+            .BackColor = Color.FromArgb(71, 85, 105),
+            .ForeColor = Color.White
+        }
+        btnOpenFolderPreview.FlatAppearance.BorderSize = 0
+        AddHandler btnOpenFolderPreview.Click, AddressOf btnOpenFolderPreview_Click
+        pnlFooter.Controls.Add(btnOpenFolderPreview)
+
+        btnCopySelectedToFolder = New Button() With {
+            .Text = "📁 Copy Selected to Folder...",
+            .Location = New Point(432, 10),
+            .Width = 180,
+            .Height = 32,
+            .FlatStyle = FlatStyle.Flat,
+            .BackColor = Color.FromArgb(37, 99, 235),
+            .ForeColor = Color.White,
+            .Font = New Font("Segoe UI Semibold", 8.5F, FontStyle.Bold),
+            .Cursor = Cursors.Hand
+        }
+        btnCopySelectedToFolder.FlatAppearance.BorderSize = 0
+        AddHandler btnCopySelectedToFolder.Click, AddressOf btnCopySelectedToFolder_Click
+        pnlFooter.Controls.Add(btnCopySelectedToFolder)
+
+        btnImportSelected = New Button() With {
+            .Text = "💾 Import / Update Checked",
+            .Location = New Point(pnlFooter.ClientSize.Width - 345, 10),
+            .Width = 245,
+            .Height = 32,
+            .Anchor = AnchorStyles.Top Or AnchorStyles.Right,
+            .FlatStyle = FlatStyle.Flat,
+            .BackColor = Color.FromArgb(22, 163, 74),
+            .ForeColor = Color.White,
+            .Font = New Font("Segoe UI Semibold", 9.0F, FontStyle.Bold)
+        }
+        btnImportSelected.FlatAppearance.BorderSize = 0
+        AddHandler btnImportSelected.Click, AddressOf btnImportSelected_Click
+        pnlFooter.Controls.Add(btnImportSelected)
+
+        btnClose = New Button() With {
+            .Text = "Close",
+            .Location = New Point(pnlFooter.ClientSize.Width - 92, 10),
+            .Width = 80,
+            .Height = 32,
+            .Anchor = AnchorStyles.Top Or AnchorStyles.Right,
+            .FlatStyle = FlatStyle.Flat,
+            .BackColor = Color.FromArgb(120, 144, 156),
+            .ForeColor = Color.White
+        }
+        btnClose.FlatAppearance.BorderSize = 0
+        AddHandler btnClose.Click, Sub() Me.Close()
+        pnlFooter.Controls.Add(btnClose)
+
+        ' Main Preview DataGrid
+        Dim pnlGridWrap As New Panel() With {
+            .Dock = DockStyle.Fill,
+            .Padding = New Padding(10)
+        }
+        Me.Controls.Add(pnlGridWrap)
+
+        pnlTop.SendToBack()
+        pnlFooter.SendToBack()
+        pnlLeft.SendToBack()
+        pnlGridWrap.BringToFront()
+
+        dgvPreview = New DataGridView() With {
+            .Dock = DockStyle.Fill,
+            .AllowUserToAddRows = False,
+            .AllowUserToDeleteRows = False,
+            .SelectionMode = DataGridViewSelectionMode.FullRowSelect,
+            .BackgroundColor = Color.White,
+            .BorderStyle = BorderStyle.FixedSingle,
+            .RowHeadersVisible = False,
+            .EnableHeadersVisualStyles = False
+        }
+        dgvPreview.RowTemplate.Height = 28
+        dgvPreview.ColumnHeadersHeight = 32
+        AddHandler dgvPreview.CellFormatting, AddressOf dgvPreview_CellFormatting
+        pnlGridWrap.Controls.Add(dgvPreview)
+
+        InitPreviewDataTable()
+    End Sub
+
+    Private Sub InitPreviewDataTable()
+        dtPreview = New DataTable()
+        dtPreview.Columns.Add("Import", GetType(Boolean))
+        dtPreview.Columns.Add("Status", GetType(String))
+        dtPreview.Columns.Add("Format", GetType(String))
+        dtPreview.Columns.Add("Title", GetType(String))
+        dtPreview.Columns.Add("Author", GetType(String))
+        dtPreview.Columns.Add("Category", GetType(String))
+        dtPreview.Columns.Add("ISBN", GetType(String))
+        dtPreview.Columns.Add("Size", GetType(Double))
+        dtPreview.Columns.Add("FilePath", GetType(String))
+        dtPreview.Columns.Add("FileHash", GetType(String))
+        dtPreview.Columns.Add("FileSizeBytes", GetType(Long))
+        dtPreview.Columns.Add("ExistingBookID", GetType(Integer))
+
+        dgvPreview.DataSource = dtPreview
+        dgvPreview.Columns("Import").Width = 55
+        dgvPreview.Columns("Status").Width = 135
+        dgvPreview.Columns("Status").ReadOnly = True
+        dgvPreview.Columns("Format").Width = 65
+        dgvPreview.Columns("Format").ReadOnly = True
+        dgvPreview.Columns("Title").Width = 220
+        dgvPreview.Columns("Author").Width = 140
+        dgvPreview.Columns("Category").Width = 130
+        dgvPreview.Columns("ISBN").Width = 105
+        dgvPreview.Columns("Size").Width = 85
+        dgvPreview.Columns("Size").ReadOnly = True
+        dgvPreview.Columns("Size").DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight
+        dgvPreview.Columns("FilePath").AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill
+        dgvPreview.Columns("FilePath").ReadOnly = True
+        dgvPreview.Columns("FileHash").Visible = False
+        dgvPreview.Columns("FileSizeBytes").Visible = False
+        dgvPreview.Columns("ExistingBookID").Visible = False
+    End Sub
+
+    Private Sub LoadSavedFoldersAndLibraries()
+        lstFolders.Items.Clear()
+        Dim savedFolders As String = Program.GetSetting("ScannerFolders", "")
+        If Not String.IsNullOrEmpty(savedFolders) Then
+            For Each f In savedFolders.Split("|"c)
+                If Not String.IsNullOrEmpty(f.Trim()) AndAlso Directory.Exists(f.Trim()) Then
+                    lstFolders.Items.Add(f.Trim())
+                End If
+            Next
+        End If
+        If lstFolders.Items.Count = 0 Then
+            AddDefaultUserFolders()
+        End If
+
+        cmbTargetLibrary.Items.Clear()
+        Try
+            Using conn As New OleDbConnection(Program.connString)
+                conn.Open()
+                Dim cmd As New OleDbCommand("SELECT LibName FROM Libraries ORDER BY LibName", conn)
+                Using reader = cmd.ExecuteReader()
+                    While reader.Read()
+                        cmbTargetLibrary.Items.Add(reader("LibName").ToString())
+                    End While
+                End Using
+            End Using
+        Catch
+        End Try
+        If Not cmbTargetLibrary.Items.Contains("Digital Library") Then
+            cmbTargetLibrary.Items.Add("Digital Library")
+        End If
+        cmbTargetLibrary.Text = Program.currentLibrary
+    End Sub
+
+    Private Sub AddDefaultUserFolders()
+        lstFolders.Items.Clear()
+        Dim docs As String = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments)
+        Dim desk As String = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)
+        Dim userProf As String = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+        Dim downloads As String = Path.Combine(userProf, "Downloads")
+
+        If Directory.Exists(docs) Then lstFolders.Items.Add(docs)
+        If Directory.Exists(downloads) Then lstFolders.Items.Add(downloads)
+        If Directory.Exists(desk) Then lstFolders.Items.Add(desk)
+        SaveFoldersSetting()
+    End Sub
+
+    Private Sub SaveFoldersSetting()
+        Dim list As New List(Of String)()
+        For Each item In lstFolders.Items
+            list.Add(item.ToString())
+        Next
+        Program.SaveSetting("ScannerFolders", String.Join("|", list.ToArray()))
+    End Sub
+
+    Private Sub btnAddFolder_Click(sender As Object, e As EventArgs)
+        Using fbd As New FolderBrowserDialog()
+            fbd.Description = "Select a folder on your PC to scan for digital books (.pdf, .epub, .mobi, .azw3, .djvu):"
+            If fbd.ShowDialog() = DialogResult.OK Then
+                If Not lstFolders.Items.Contains(fbd.SelectedPath) Then
+                    lstFolders.Items.Add(fbd.SelectedPath)
+                    SaveFoldersSetting()
+                End If
+            End If
+        End Using
+    End Sub
+
+    Private Sub btnRemoveFolder_Click(sender As Object, e As EventArgs)
+        If lstFolders.SelectedIndex >= 0 Then
+            lstFolders.Items.RemoveAt(lstFolders.SelectedIndex)
+            SaveFoldersSetting()
+        End If
+    End Sub
+
+    Private Sub btnAddDefaultFolders_Click(sender As Object, e As EventArgs)
+        AddDefaultUserFolders()
+    End Sub
+
+    ' Load existing books map by FilePath and FileHash so we can detect Already Linked vs Moved vs New
+    Private Sub LoadExistingLibraryIndex(ByRef byPath As Dictionary(Of String, Integer), ByRef byHash As Dictionary(Of String, Integer))
+        byPath = New Dictionary(Of String, Integer)(StringComparer.OrdinalIgnoreCase)
+        byHash = New Dictionary(Of String, Integer)(StringComparer.OrdinalIgnoreCase)
+        Try
+            Using conn As New OleDbConnection(Program.connString)
+                conn.Open()
+                Dim cmd As New OleDbCommand("SELECT ID, FilePath, FileHash FROM Books", conn)
+                Using reader = cmd.ExecuteReader()
+                    While reader.Read()
+                        Dim bid As Integer = Convert.ToInt32(reader("ID"))
+                        If reader("FilePath") IsNot DBNull.Value Then
+                            Dim fp As String = reader("FilePath").ToString().Trim()
+                            If Not String.IsNullOrEmpty(fp) AndAlso Not byPath.ContainsKey(fp) Then
+                                byPath.Add(fp, bid)
+                            End If
+                        End If
+                        If reader("FileHash") IsNot DBNull.Value Then
+                            Dim fh As String = reader("FileHash").ToString().Trim()
+                            If Not String.IsNullOrEmpty(fh) AndAlso Not byHash.ContainsKey(fh) Then
+                                byHash.Add(fh, bid)
+                            End If
+                        End If
+                    End While
+                End Using
+            End Using
+        Catch
+        End Try
+    End Sub
+
+    Private Sub btnStartScan_Click(sender As Object, e As EventArgs)
+        Dim allowedExts As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+        If chkPdf.Checked Then allowedExts.Add(".pdf")
+        If chkEpub.Checked Then allowedExts.Add(".epub")
+        If chkMobi.Checked Then allowedExts.Add(".mobi")
+        If chkAzw3.Checked Then allowedExts.Add(".azw3")
+        If chkDjvu.Checked Then allowedExts.Add(".djvu")
+
+        If allowedExts.Count = 0 Then
+            MessageBox.Show("Please check at least one eBook format (.pdf, .epub, etc.) to scan.", "Format Required", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+            Return
+        End If
+
+        Dim roots As New List(Of String)()
+        If chkScanAllDrives.Checked Then
+            For Each drv As DriveInfo In DriveInfo.GetDrives()
+                If drv.IsReady AndAlso (drv.DriveType = DriveType.Fixed OrElse drv.DriveType = DriveType.Removable) Then
+                    roots.Add(drv.RootDirectory.FullName)
+                End If
+            Next
+        Else
+            For Each item In lstFolders.Items
+                If Directory.Exists(item.ToString()) Then roots.Add(item.ToString())
+            Next
+        End If
+
+        If roots.Count = 0 Then
+            MessageBox.Show("Please add at least one folder to scan or check 'Scan all local drives'.", "No Folders Selected", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+            Return
+        End If
+
+        Dim minBytes As Long = CLng(numMinSizeKb.Value) * 1024L
+        Dim rawExcludes As String() = txtExcludeKeywords.Text.Split(","c)
+        Dim excludeWords As New List(Of String)()
+        For Each w In rawExcludes
+            If Not String.IsNullOrEmpty(w.Trim()) Then excludeWords.Add(w.Trim().ToLower())
+        Next
+
+        Me.Cursor = Cursors.WaitCursor
+        btnStartScan.Enabled = False
+        dtPreview.Rows.Clear()
+        pbScan.Style = ProgressBarStyle.Marquee
+        lblScanSummary.Text = "Scanning directories for eBooks..."
+        Application.DoEvents()
+
+        Dim discoveredFiles As New List(Of String)()
+        Dim seenFiles As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+
+        For Each root In roots
+            CollectEbookFilesSafe(root, allowedExts, minBytes, excludeWords, discoveredFiles, seenFiles)
+        Next
+
+        Dim byPath As Dictionary(Of String, Integer) = Nothing
+        Dim byHash As Dictionary(Of String, Integer) = Nothing
+        LoadExistingLibraryIndex(byPath, byHash)
+
+        pbScan.Style = ProgressBarStyle.Continuous
+        pbScan.Minimum = 0
+        pbScan.Maximum = Math.Max(1, discoveredFiles.Count)
+        pbScan.Value = 0
+
+        Dim newCount As Integer = 0
+        Dim movedCount As Integer = 0
+        Dim linkedCount As Integer = 0
+
+        For i As Integer = 0 To discoveredFiles.Count - 1
+            Dim fp As String = discoveredFiles(i)
+            pbScan.Value = i + 1
+            If i Mod 10 = 0 Then
+                lblScanSummary.Text = String.Format("Analyzing metadata & hash ({0}/{1}): {2}", i + 1, discoveredFiles.Count, Path.GetFileName(fp))
+                Application.DoEvents()
+            End If
+
+            Try
+                Dim fi As New FileInfo(fp)
+                Dim ext As String = fi.Extension.TrimStart("."c).ToUpper()
+                Dim fHash As String = Program.ComputeFastFileHash(fp)
+
+                Dim status As String = "New"
+                Dim shouldImport As Boolean = True
+                Dim existingId As Integer = 0
+
+                If byPath.ContainsKey(fp) Then
+                    status = "Already Linked"
+                    shouldImport = False
+                    existingId = byPath(fp)
+                    linkedCount += 1
+                ElseIf Not String.IsNullOrEmpty(fHash) AndAlso byHash.ContainsKey(fHash) Then
+                    status = "Moved - Auto-Relink"
+                    shouldImport = True
+                    existingId = byHash(fHash)
+                    movedCount += 1
+                Else
+                    newCount += 1
+                End If
+
+                Dim title As String = ""
+                Dim author As String = ""
+                Dim category As String = ""
+                Dim isbn As String = ""
+
+                ExtractLocalFileMetadata(fp, title, author, category, isbn)
+
+                Dim row As DataRow = dtPreview.NewRow()
+                row("Import") = shouldImport
+                row("Status") = status
+                row("Format") = ext
+                row("Title") = title
+                row("Author") = author
+                row("Category") = category
+                row("ISBN") = isbn
+                row("Size") = CDbl(fi.Length) / 1048576.0R
+                row("FilePath") = fp
+                row("FileHash") = fHash
+                row("FileSizeBytes") = fi.Length
+                row("ExistingBookID") = existingId
+                dtPreview.Rows.Add(row)
+            Catch
+            End Try
+        Next
+
+        pbScan.Value = pbScan.Maximum
+        lblScanSummary.Text = String.Format("Scan Complete: {0} eBooks found ({1} New, {2} Moved/Auto-Relinkable, {3} Already Linked).", discoveredFiles.Count, newCount, movedCount, linkedCount)
+        btnStartScan.Enabled = True
+        Me.Cursor = Cursors.Default
+    End Sub
+
+    ' Safe recursive directory walker that skips Windows, Program Files, AppData, recycle bins, and permission blocks
+    Private Sub CollectEbookFilesSafe(dirPath As String, allowedExts As HashSet(Of String), minBytes As Long, excludeWords As List(Of String), results As List(Of String), seenFiles As HashSet(Of String))
+        Dim stack As New Stack(Of String)()
+        stack.Push(dirPath)
+
+        Dim skipDirs As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase) From {
+            "windows", "program files", "program files (x86)", "programdata", "$recycle.bin",
+            "system volume information", "appdata", "node_modules", ".git", ".vs", "obj", "bin", "recovery"
+        }
+
+        While stack.Count > 0
+            Dim currentDir As String = stack.Pop()
+            If stack.Count Mod 25 = 0 Then Application.DoEvents()
+
+            Try
+                For Each f In Directory.GetFiles(currentDir)
+                    If seenFiles.Contains(f) Then Continue For
+                    Dim ext As String = Path.GetExtension(f)
+                    If String.IsNullOrEmpty(ext) OrElse Not allowedExts.Contains(ext) Then Continue For
+
+                    Dim fNameLower As String = Path.GetFileNameWithoutExtension(f).ToLower()
+                    Dim excluded As Boolean = False
+                    For Each kw In excludeWords
+                        If fNameLower.Contains(kw) Then
+                            excluded = True
+                            Exit For
+                        End If
+                    Next
+                    If excluded Then Continue For
+
+                    Dim fi As New FileInfo(f)
+                    If fi.Length < minBytes Then Continue For
+
+                    seenFiles.Add(f)
+                    results.Add(f)
+                Next
+            Catch
+            End Try
+
+            Try
+                For Each subDir In Directory.GetDirectories(currentDir)
+                    Dim dName As String = Path.GetFileName(subDir)
+                    If String.IsNullOrEmpty(dName) OrElse dName.StartsWith(".") OrElse dName.StartsWith("$") Then Continue For
+                    If skipDirs.Contains(dName) Then Continue For
+                    stack.Push(subDir)
+                Next
+            Catch
+            End Try
+        End While
+    End Sub
+
+    ' Hybrid Stage 1: Extract Title, Author, ISBN, and Category from filename, parent folder, and PDF/EPUB header bytes
+    Private Sub ExtractLocalFileMetadata(filePath As String, ByRef title As String, ByRef author As String, ByRef category As String, ByRef isbn As String)
+        Dim rawName As String = Path.GetFileNameWithoutExtension(filePath)
+        Dim cleanName As String = rawName.Replace("_", " ").Replace(".", " ").Trim()
+
+        ' Extract ISBN if present in filename
+        Dim isbnMatch = Regex.Match(rawName, "(97[89][-\s]?\d{1,5}[-\s]?\d{1,7}[-\s]?\d{1,6}[-\s]?\d|\b\d{9}[\dXx]\b)")
+        If isbnMatch.Success Then
+            isbn = isbnMatch.Value.Replace("-", "").Replace(" ", "").Trim()
+            cleanName = cleanName.Replace(isbnMatch.Value, "").Trim(" "c, "-"c, "("c, ")"c, "["c, "]"c)
+        End If
+
+        ' Check "Author - Title" or "Title - Author" pattern in filename
+        If cleanName.Contains(" - ") Then
+            Dim parts As String() = cleanName.Split(New String() {" - "}, StringSplitOptions.RemoveEmptyEntries)
+            If parts.Length >= 2 Then
+                author = parts(0).Trim()
+                title = parts(1).Trim()
+            Else
+                title = cleanName
+            End If
+        ElseIf cleanName.ToLower().Contains(" by ") Then
+            Dim idx As Integer = cleanName.ToLower().LastIndexOf(" by ")
+            title = cleanName.Substring(0, idx).Trim()
+            author = cleanName.Substring(idx + 4).Trim()
+        Else
+            title = cleanName
+        End If
+
+        ' Try lightweight PDF header inspection (/Title and /Author or ISBN inside first 32KB)
+        Dim ext As String = Path.GetExtension(filePath).ToLower()
+        If ext = ".pdf" Then
+            Try
+                Using fs As New FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)
+                    Dim bufLen As Integer = CInt(Math.Min(32768, fs.Length))
+                    Dim buf(bufLen - 1) As Byte
+                    fs.Read(buf, 0, bufLen)
+                    Dim headerText As String = Encoding.ASCII.GetString(buf)
+
+                    Dim mTitle = Regex.Match(headerText, "/Title\s*\(([^\)]{3,120})\)")
+                    If mTitle.Success Then
+                        Dim candidateTitle As String = mTitle.Groups(1).Value.Trim()
+                        If Not candidateTitle.ToLower().Contains("microsoft word") AndAlso Not candidateTitle.ToLower().Contains("untitled") AndAlso candidateTitle.Length > 3 Then
+                            If String.IsNullOrEmpty(title) OrElse title.Length < 4 Then title = candidateTitle
+                        End If
+                    End If
+
+                    Dim mAuthor = Regex.Match(headerText, "/Author\s*\(([^\)]{2,80})\)")
+                    If mAuthor.Success AndAlso String.IsNullOrEmpty(author) Then
+                        Dim candidateAuthor As String = mAuthor.Groups(1).Value.Trim()
+                        If Not candidateAuthor.ToLower().Contains("admin") AndAlso Not candidateAuthor.ToLower().Contains("user") Then
+                            author = candidateAuthor
+                        End If
+                    End If
+
+                    If String.IsNullOrEmpty(isbn) Then
+                        Dim mIsbn = Regex.Match(headerText, "ISBN(?:-13|-10)?[\s:]*([0-9\-]{10,17})", RegexOptions.IgnoreCase)
+                        If mIsbn.Success Then
+                            Dim candIsbn = mIsbn.Groups(1).Value.Replace("-", "").Trim()
+                            If candIsbn.Length = 10 OrElse candIsbn.Length = 13 Then isbn = candIsbn
+                        End If
+                    End If
+                End Using
+            Catch
+            End Try
+        ElseIf ext = ".epub" Then
+            Try
+                Using archive As ZipArchive = ZipFile.OpenRead(filePath)
+                    Dim opfEntry As ZipArchiveEntry = Nothing
+                    For Each entry As ZipArchiveEntry In archive.Entries
+                        If entry.FullName.EndsWith(".opf", StringComparison.OrdinalIgnoreCase) Then
+                            opfEntry = entry
+                            Exit For
+                        End If
+                    Next
+                    If opfEntry IsNot Nothing Then
+                        Using srOpf As New StreamReader(opfEntry.Open(), Encoding.UTF8)
+                            Dim opfText As String = srOpf.ReadToEnd()
+                            Dim mT = Regex.Match(opfText, "<dc:title[^>]*>([^<]+)</dc:title>", RegexOptions.IgnoreCase)
+                            If mT.Success Then
+                                Dim candT As String = WebUtility.HtmlDecode(mT.Groups(1).Value.Trim())
+                                If candT.Length > 2 Then title = candT
+                            End If
+                            Dim mA = Regex.Match(opfText, "<dc:creator[^>]*>([^<]+)</dc:creator>", RegexOptions.IgnoreCase)
+                            If mA.Success Then
+                                Dim candA As String = WebUtility.HtmlDecode(mA.Groups(1).Value.Trim())
+                                If Not String.IsNullOrEmpty(candA) Then author = candA
+                            End If
+                            Dim mS = Regex.Match(opfText, "<dc:subject[^>]*>([^<]+)</dc:subject>", RegexOptions.IgnoreCase)
+                            If mS.Success Then
+                                Dim candS As String = WebUtility.HtmlDecode(mS.Groups(1).Value.Trim())
+                                If Not String.IsNullOrEmpty(candS) Then category = candS
+                            End If
+                            If String.IsNullOrEmpty(isbn) Then
+                                Dim mI = Regex.Match(opfText, "<dc:identifier[^>]*>[^<]*?(97[89][-\s]?\d{1,5}[-\s]?\d{1,7}[-\s]?\d{1,6}[-\s]?\d|\b\d{9}[\dXx]\b)[^<]*?</dc:identifier>", RegexOptions.IgnoreCase)
+                                If mI.Success Then
+                                    isbn = mI.Groups(1).Value.Replace("-", "").Replace(" ", "").Trim()
+                                End If
+                            End If
+                        End Using
+                    End If
+                End Using
+            Catch
+            End Try
+        End If
+
+        If String.IsNullOrEmpty(title) Then title = rawName
+        If String.IsNullOrEmpty(author) Then author = "Unknown Author"
+
+        ' Infer category from parent folder name and title keywords if not set from EPUB subject
+        If String.IsNullOrEmpty(category) Then
+            category = InferCategoryFromFolderAndTitle(filePath, title)
+        End If
+    End Sub
+
+    Private Function InferCategoryFromFolderAndTitle(filePath As String, title As String) As String
+        Dim parentDir As String = ""
+        Try
+            parentDir = Path.GetFileName(Path.GetDirectoryName(filePath))
+        Catch
+        End Try
+
+        Dim genericFolders As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase) From {
+            "downloads", "documents", "desktop", "books", "ebooks", "e-books", "pdfs", "pdf", "library", "my k library", "new folder", "users"
+        }
+
+        Dim combined As String = (parentDir & " " & title).ToLower()
+
+        If combined.Contains("python") OrElse combined.Contains("java") OrElse combined.Contains("c++") OrElse combined.Contains("c#") OrElse combined.Contains("code") OrElse combined.Contains("programming") OrElse combined.Contains("software") OrElse combined.Contains("algorithm") OrElse combined.Contains("linux") OrElse combined.Contains("sql") OrElse combined.Contains("database") OrElse combined.Contains("web") OrElse combined.Contains("artificial intelligence") OrElse combined.Contains("machine learning") Then
+            Return "Computers"
+        ElseIf combined.Contains("physics") OrElse combined.Contains("chemistry") OrElse combined.Contains("biology") OrElse combined.Contains("quantum") OrElse combined.Contains("science") OrElse combined.Contains("math") OrElse combined.Contains("calculus") Then
+            Return "Science"
+        ElseIf combined.Contains("engineering") OrElse combined.Contains("circuit") OrElse combined.Contains("robotics") OrElse combined.Contains("technology") OrElse combined.Contains("network") Then
+            Return "Technology"
+        ElseIf combined.Contains("history") OrElse combined.Contains("empire") OrElse combined.Contains("war") OrElse combined.Contains("civilization") OrElse combined.Contains("تاريخ") Then
+            Return "History"
+        ElseIf combined.Contains("philosophy") OrElse combined.Contains("ethics") OrElse combined.Contains("فلسفة") Then
+            Return "Philosophy"
+        ElseIf combined.Contains("psychology") OrElse combined.Contains("mind") OrElse combined.Contains("habit") OrElse combined.Contains("عقل") OrElse combined.Contains("نفس") Then
+            Return "Psychology"
+        ElseIf combined.Contains("business") OrElse combined.Contains("management") OrElse combined.Contains("marketing") OrElse combined.Contains("startup") OrElse combined.Contains("leadership") Then
+            Return "Business"
+        ElseIf combined.Contains("economics") OrElse combined.Contains("finance") OrElse combined.Contains("investing") OrElse combined.Contains("money") Then
+            Return "Economics"
+        ElseIf combined.Contains("medicine") OrElse combined.Contains("anatomy") OrElse combined.Contains("clinical") OrElse combined.Contains("health") OrElse combined.Contains("طب") Then
+            Return "Medicine"
+        ElseIf combined.Contains("novel") OrElse combined.Contains("fiction") OrElse combined.Contains("story") OrElse combined.Contains("رواية") OrElse combined.Contains("قصص") Then
+            Return "Fiction"
+        ElseIf combined.Contains("religion") OrElse combined.Contains("islam") OrElse combined.Contains("quran") OrElse combined.Contains("fiqh") OrElse combined.Contains("دين") OrElse combined.Contains("تفسير") Then
+            Return "Religion"
+        ElseIf combined.Contains("literature") OrElse combined.Contains("poetry") OrElse combined.Contains("أدب") OrElse combined.Contains("شعر") Then
+            Return "Literature"
+        ElseIf combined.Contains("law") OrElse combined.Contains("legal") OrElse combined.Contains("قانون") Then
+            Return "Law"
+        ElseIf combined.Contains("art") OrElse combined.Contains("design") OrElse combined.Contains("architecture") Then
+            Return "Art"
+        End If
+
+        If Not String.IsNullOrEmpty(parentDir) AndAlso Not genericFolders.Contains(parentDir) AndAlso parentDir.Length >= 3 AndAlso parentDir.Length <= 35 Then
+            Return parentDir
+        End If
+
+        Return "Reference"
+    End Function
+
+    ' Verify & Heal Existing Library Links: scans current database eBooks, flags missing files, and auto-heals moved files via SHA-256 hash
+    Private Sub btnVerifyExistingLinks_Click(sender As Object, e As EventArgs)
+        Me.Cursor = Cursors.WaitCursor
+        dtPreview.Rows.Clear()
+        lblScanSummary.Text = "Verifying all linked eBook files in the database..."
+        Application.DoEvents()
+
+        ' Build a hash index of files currently in selected folders so we can auto-heal moved files
+        Dim hashToCurrentFile As New Dictionary(Of String, String)(StringComparer.OrdinalIgnoreCase)
+        Dim allowedExts As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase) From {".pdf", ".epub", ".mobi", ".azw3", ".djvu"}
+        Dim roots As New List(Of String)()
+        For Each item In lstFolders.Items
+            If Directory.Exists(item.ToString()) Then roots.Add(item.ToString())
+        Next
+
+        Dim diskFiles As New List(Of String)()
+        Dim seen As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+        For Each r In roots
+            CollectEbookFilesSafe(r, allowedExts, 1024, New List(Of String)(), diskFiles, seen)
+        Next
+        For Each df In diskFiles
+            Dim h As String = Program.ComputeFastFileHash(df)
+            If Not String.IsNullOrEmpty(h) AndAlso Not hashToCurrentFile.ContainsKey(h) Then
+                hashToCurrentFile.Add(h, df)
+            End If
+        Next
+
+        Dim healthyCount As Integer = 0
+        Dim healedCount As Integer = 0
+        Dim brokenCount As Integer = 0
+
+        Try
+            Using conn As New OleDbConnection(Program.connString)
+                conn.Open()
+                Dim cmd As New OleDbCommand("SELECT ID, Title, Author, Genre, ISBN, BookFormat, FilePath, FileHash, FileSizeBytes FROM Books WHERE FilePath IS NOT NULL AND FilePath <> ''", conn)
+                Using reader = cmd.ExecuteReader()
+                    While reader.Read()
+                        Dim bid As Integer = Convert.ToInt32(reader("ID"))
+                        Dim title As String = reader("Title").ToString()
+                        Dim author As String = If(reader("Author") Is DBNull.Value, "", reader("Author").ToString())
+                        Dim genre As String = If(reader("Genre") Is DBNull.Value, "Reference", reader("Genre").ToString())
+                        Dim isbn As String = If(reader("ISBN") Is DBNull.Value, "", reader("ISBN").ToString())
+                        Dim fmt As String = If(reader("BookFormat") Is DBNull.Value, "PDF", reader("BookFormat").ToString())
+                        Dim fp As String = reader("FilePath").ToString()
+                        Dim fh As String = If(reader("FileHash") Is DBNull.Value, "", reader("FileHash").ToString())
+                        Dim fSize As Long = If(reader("FileSizeBytes") Is DBNull.Value, 0L, Convert.ToInt64(reader("FileSizeBytes")))
+
+                        Dim status As String = "Linked"
+                        Dim checkImport As Boolean = False
+
+                        If File.Exists(fp) Then
+                            status = "Linked (OK)"
+                            healthyCount += 1
+                            If String.IsNullOrEmpty(fh) Then
+                                fh = Program.ComputeFastFileHash(fp)
+                                checkImport = True
+                            End If
+                        ElseIf Not String.IsNullOrEmpty(fh) AndAlso hashToCurrentFile.ContainsKey(fh) Then
+                            fp = hashToCurrentFile(fh)
+                            status = "Moved - Auto-Relink"
+                            checkImport = True
+                            healedCount += 1
+                        Else
+                            status = "Broken Link"
+                            checkImport = False
+                            brokenCount += 1
+                        End If
+
+                        Dim row As DataRow = dtPreview.NewRow()
+                        row("Import") = checkImport
+                        row("Status") = status
+                        row("Format") = fmt
+                        row("Title") = title
+                        row("Author") = author
+                        row("Category") = genre
+                        row("ISBN") = isbn
+                        row("Size") = CDbl(fSize) / 1048576.0R
+                        row("FilePath") = fp
+                        row("FileHash") = fh
+                        row("FileSizeBytes") = fSize
+                        row("ExistingBookID") = bid
+                        dtPreview.Rows.Add(row)
+                    End While
+                End Using
+            End Using
+        Catch ex As Exception
+            MessageBox.Show("Error verifying links: " & ex.Message)
+        Finally
+            Me.Cursor = Cursors.Default
+        End Try
+
+        lblScanSummary.Text = String.Format("Link Verification Complete: {0} Healthy, {1} Moved (Checked for Auto-Relink), {2} Broken Links.", healthyCount, healedCount, brokenCount)
+    End Sub
+
+    ' Hybrid Stage 2: Enrich checked rows using Google Books API + Gemini AI for smart categorization & author normalization
+    Private Sub btnAiEnrichSelected_Click(sender As Object, e As EventArgs)
+        If dtPreview.Rows.Count = 0 Then
+            MessageBox.Show("Please run a scan first so there are books in the preview table to enrich.", "No Books to Enrich")
+            Return
+        End If
+        dgvPreview.EndEdit()
+
+        Me.Cursor = Cursors.WaitCursor
+        btnAiEnrichSelected.Enabled = False
+        Dim enrichedCount As Integer = 0
+        Dim checkedRows As New List(Of DataRow)()
+        For Each r As DataRow In dtPreview.Rows
+            If CBool(r("Import")) Then checkedRows.Add(r)
+        Next
+
+        If checkedRows.Count = 0 Then
+            MessageBox.Show("Please check at least one book row to enrich.", "No Rows Checked")
+            btnAiEnrichSelected.Enabled = True
+            Me.Cursor = Cursors.Default
+            Return
+        End If
+
+        pbScan.Minimum = 0
+        pbScan.Maximum = checkedRows.Count
+        pbScan.Value = 0
+
+        ' Load optional Gemini API key from Settings table or environment
+        Dim geminiKey As String = Program.GetSetting("GeminiApiKey", "").Trim()
+        If String.IsNullOrEmpty(geminiKey) Then
+            Dim envKey As String = Environment.GetEnvironmentVariable("GEMINI_API_KEY")
+            If Not String.IsNullOrEmpty(envKey) Then geminiKey = envKey.Trim()
+        End If
+
+        For i As Integer = 0 To checkedRows.Count - 1
+            Dim r As DataRow = checkedRows(i)
+            pbScan.Value = i + 1
+            Dim curTitle As String = r("Title").ToString().Trim()
+            Dim curIsbn As String = r("ISBN").ToString().Trim()
+            lblScanSummary.Text = String.Format("Enriching metadata & category ({0}/{1}): {2}...", i + 1, checkedRows.Count, curTitle)
+            Application.DoEvents()
+
+            Dim rowEnriched As Boolean = False
+
+            ' Stage 2a: Google Books API
+            Try
+                Dim query As String = If(Not String.IsNullOrEmpty(curIsbn), "isbn:" & curIsbn, Uri.EscapeDataString(curTitle))
+                Dim gUrl As String = "https://www.googleapis.com/books/v1/volumes?q=" & query & "&maxResults=1"
+                Dim req As HttpWebRequest = DirectCast(WebRequest.Create(gUrl), HttpWebRequest)
+                req.Timeout = 6000
+                Using resp As HttpWebResponse = DirectCast(req.GetResponse(), HttpWebResponse)
+                    Using sr As New StreamReader(resp.GetResponseStream(), Encoding.UTF8)
+                        Dim json As String = sr.ReadToEnd()
+                        If Not json.Contains("""totalItems"": 0") AndAlso json.Contains("""volumeInfo""") Then
+                            Dim foundTitle As String = Regex.Match(json, """title"":\s*""([^""]+)""").Groups(1).Value
+                            Dim foundAuthor As String = Regex.Match(json, """authors"":\s*\[\s*""([^""]+)""").Groups(1).Value
+                            Dim foundCat As String = Regex.Match(json, """categories"":\s*\[\s*""([^""]+)""").Groups(1).Value
+                            Dim foundIsbn As String = Regex.Match(json, """identifier"":\s*""(97[89]\d{10})""").Groups(1).Value
+
+                            If Not String.IsNullOrEmpty(foundTitle) Then r("Title") = foundTitle
+                            If Not String.IsNullOrEmpty(foundAuthor) Then r("Author") = foundAuthor
+                            If Not String.IsNullOrEmpty(foundCat) Then r("Category") = foundCat
+                            If String.IsNullOrEmpty(curIsbn) AndAlso Not String.IsNullOrEmpty(foundIsbn) Then r("ISBN") = foundIsbn
+                            rowEnriched = True
+                        End If
+                    End Using
+                End Using
+            Catch
+            End Try
+
+            ' Stage 2b: OpenLibrary fallback if Google Books returned no match
+            If Not rowEnriched Then
+                Try
+                    Dim olQuery As String = If(Not String.IsNullOrEmpty(curIsbn), "isbn=" & Uri.EscapeDataString(curIsbn), "q=" & Uri.EscapeDataString(curTitle))
+                    Dim olUrl As String = "https://openlibrary.org/search.json?" & olQuery & "&limit=1"
+                    Dim reqOl As HttpWebRequest = DirectCast(WebRequest.Create(olUrl), HttpWebRequest)
+                    reqOl.Timeout = 6000
+                    reqOl.UserAgent = "MyKLibrary/1.0"
+                    Using respOl As HttpWebResponse = DirectCast(reqOl.GetResponse(), HttpWebResponse)
+                        Using srOl As New StreamReader(respOl.GetResponseStream(), Encoding.UTF8)
+                            Dim olJson As String = srOl.ReadToEnd()
+                            If olJson.Contains("""docs"":") AndAlso Not olJson.Contains("""numFound"": 0") Then
+                                Dim olTitle As String = Regex.Match(olJson, """title"":\s*""([^""]+)""").Groups(1).Value
+                                Dim olAuthor As String = Regex.Match(olJson, """author_name"":\s*\[\s*""([^""]+)""").Groups(1).Value
+                                Dim olSubj As String = Regex.Match(olJson, """subject"":\s*\[\s*""([^""]+)""").Groups(1).Value
+                                Dim olIsbn As String = Regex.Match(olJson, """isbn"":\s*\[\s*""(97[89]\d{10}|\d{9}[\dXx])""").Groups(1).Value
+
+                                If Not String.IsNullOrEmpty(olTitle) Then r("Title") = olTitle
+                                If Not String.IsNullOrEmpty(olAuthor) AndAlso (r("Author").ToString() = "Unknown Author" OrElse String.IsNullOrEmpty(r("Author").ToString())) Then r("Author") = olAuthor
+                                If Not String.IsNullOrEmpty(olSubj) AndAlso (r("Category").ToString() = "Reference" OrElse String.IsNullOrEmpty(r("Category").ToString())) Then r("Category") = olSubj
+                                If String.IsNullOrEmpty(curIsbn) AndAlso Not String.IsNullOrEmpty(olIsbn) Then r("ISBN") = olIsbn
+                                rowEnriched = True
+                            End If
+                        End Using
+                    End Using
+                Catch
+                End Try
+            End If
+
+            ' Stage 2c: Optional Gemini AI category fallback when key is configured and category is still generic
+            If Not String.IsNullOrEmpty(geminiKey) AndAlso (r("Category").ToString() = "Reference" OrElse String.IsNullOrEmpty(r("Category").ToString())) Then
+                Try
+                    Dim safeTitle As String = r("Title").ToString().Replace("\", "\\").Replace(vbCr, " ").Replace(vbLf, " ")
+                    Dim gemUrl As String = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=" & Uri.EscapeDataString(geminiKey)
+                    Dim promptText As String = "Pick exactly ONE category name from (Fiction, Non-Fiction, Science, History, Biography, Fantasy, Mystery, Philosophy, Psychology, Technology, Art, Education, Law, Medicine, Literature, Computers, Business, Economics, Reference) for the book titled: " & safeTitle & ". Reply with ONLY the single category word."
+                    Dim bodyJson As String = "{""contents"":[{""parts"":[{""text"":""" & promptText.Replace("""", "\""") & """}]}]}"
+                    Dim reqG As HttpWebRequest = DirectCast(WebRequest.Create(gemUrl), HttpWebRequest)
+                    reqG.Method = "POST"
+                    reqG.ContentType = "application/json"
+                    reqG.Timeout = 7000
+                    Dim bodyBytes As Byte() = Encoding.UTF8.GetBytes(bodyJson)
+                    Using rs As Stream = reqG.GetRequestStream()
+                        rs.Write(bodyBytes, 0, bodyBytes.Length)
+                    End Using
+                    Using respG As HttpWebResponse = DirectCast(reqG.GetResponse(), HttpWebResponse)
+                        Using srG As New StreamReader(respG.GetResponseStream(), Encoding.UTF8)
+                            Dim gJson As String = srG.ReadToEnd()
+                            Dim mTxt = Regex.Match(gJson, """text"":\s*""([^""\\]+)""")
+                            If mTxt.Success Then
+                                Dim aiCat As String = mTxt.Groups(1).Value.Trim().Trim("."c)
+                                If Not String.IsNullOrEmpty(aiCat) AndAlso aiCat.Length <= 30 Then
+                                    r("Category") = aiCat
+                                    rowEnriched = True
+                                End If
+                            End If
+                        End Using
+                    End Using
+                Catch
+                End Try
+            End If
+
+            If rowEnriched Then enrichedCount += 1
+        Next
+
+        lblScanSummary.Text = String.Format("Online Enrichment Complete: {0} of {1} checked books enriched with verified Author, Category & ISBN.", enrichedCount, checkedRows.Count)
+        btnAiEnrichSelected.Enabled = True
+        Me.Cursor = Cursors.Default
+    End Sub
+
+    Private Sub dgvPreview_CellFormatting(sender As Object, e As DataGridViewCellFormattingEventArgs)
+        If e.RowIndex < 0 OrElse e.Value Is Nothing Then Return
+        Dim colName As String = dgvPreview.Columns(e.ColumnIndex).Name
+        If colName = "Status" Then
+            Dim st As String = e.Value.ToString()
+            If st = "New" Then
+                e.CellStyle.BackColor = Color.FromArgb(220, 252, 231)
+                e.CellStyle.ForeColor = Color.FromArgb(22, 101, 52)
+                e.CellStyle.Font = New Font("Segoe UI Semibold", 8.5F, FontStyle.Bold)
+            ElseIf st.StartsWith("Moved") Then
+                e.CellStyle.BackColor = Color.FromArgb(254, 243, 199)
+                e.CellStyle.ForeColor = Color.FromArgb(146, 64, 14)
+                e.CellStyle.Font = New Font("Segoe UI Semibold", 8.5F, FontStyle.Bold)
+            ElseIf st.Contains("Broken") Then
+                e.CellStyle.BackColor = Color.FromArgb(254, 226, 226)
+                e.CellStyle.ForeColor = Color.FromArgb(153, 27, 27)
+                e.CellStyle.Font = New Font("Segoe UI Semibold", 8.5F, FontStyle.Bold)
+            Else
+                e.CellStyle.ForeColor = Color.Gray
+            End If
+        ElseIf colName = "Format" Then
+            Dim fmt As String = e.Value.ToString().ToUpper()
+            If fmt = "PDF" Then
+                e.CellStyle.ForeColor = Color.FromArgb(185, 28, 28)
+                e.CellStyle.Font = New Font("Segoe UI Semibold", 8.5F, FontStyle.Bold)
+            ElseIf fmt = "EPUB" Then
+                e.CellStyle.ForeColor = Color.FromArgb(6, 95, 70)
+                e.CellStyle.Font = New Font("Segoe UI Semibold", 8.5F, FontStyle.Bold)
+            Else
+                e.CellStyle.ForeColor = Color.FromArgb(30, 64, 175)
+                e.CellStyle.Font = New Font("Segoe UI Semibold", 8.5F, FontStyle.Bold)
+            End If
+        ElseIf colName = "Size" AndAlso Not IsDBNull(e.Value) Then
+            Dim mbVal As Double = Convert.ToDouble(e.Value)
+            Dim byteEst As Long = CLng(Math.Round(mbVal * 1048576.0R))
+            e.Value = Program.FormatFileSize(byteEst)
+            e.FormattingApplied = True
+        End If
+    End Sub
+
+    Private Sub btnSelectAllNew_Click(sender As Object, e As EventArgs)
+        For Each r As DataRow In dtPreview.Rows
+            Dim st As String = r("Status").ToString()
+            r("Import") = (st = "New" OrElse st.StartsWith("Moved"))
+        Next
+    End Sub
+
+    Private Sub btnUnselectAll_Click(sender As Object, e As EventArgs)
+        For Each r As DataRow In dtPreview.Rows
+            r("Import") = False
+        Next
+    End Sub
+
+    Private Sub btnOpenSelectedPreview_Click(sender As Object, e As EventArgs)
+        If dgvPreview.SelectedRows.Count = 0 Then Return
+        Dim fp As String = dgvPreview.SelectedRows(0).Cells("FilePath").Value.ToString()
+        If File.Exists(fp) Then
+            Try
+                Process.Start(fp)
+            Catch ex As Exception
+                MessageBox.Show("Could not launch file: " & ex.Message)
+            End Try
+        Else
+            MessageBox.Show("File does not exist at path: " & fp, "Broken Link", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+        End If
+    End Sub
+
+    Private Sub btnOpenFolderPreview_Click(sender As Object, e As EventArgs)
+        If dgvPreview.SelectedRows.Count = 0 Then Return
+        Dim fp As String = dgvPreview.SelectedRows(0).Cells("FilePath").Value.ToString()
+        If File.Exists(fp) Then
+            Process.Start("explorer.exe", "/select,""" & fp & """")
+        End If
+    End Sub
+
+    Private Sub btnImportSelected_Click(sender As Object, e As EventArgs)
+        dgvPreview.EndEdit()
+        Dim rowsToProcess As New List(Of DataRow)()
+        For Each r As DataRow In dtPreview.Rows
+            If CBool(r("Import")) Then rowsToProcess.Add(r)
+        Next
+
+        If rowsToProcess.Count = 0 Then
+            MessageBox.Show("Please check at least one eBook in the table to import or update.", "Nothing Checked", MessageBoxButtons.OK, MessageBoxIcon.Information)
+            Return
+        End If
+
+        Dim targetLib As String = cmbTargetLibrary.Text.Trim()
+        If String.IsNullOrEmpty(targetLib) Then targetLib = Program.currentLibrary
+
+        Me.Cursor = Cursors.WaitCursor
+        btnImportSelected.Enabled = False
+        Dim importedCount As Integer = 0
+        Dim relinkedCount As Integer = 0
+
+        Try
+            Using conn As New OleDbConnection(Program.connString)
+                conn.Open()
+
+                ' Ensure target library exists
+                Try
+                    Using cmdLib As New OleDbCommand("INSERT INTO Libraries (LibName) VALUES (?)", conn)
+                        cmdLib.Parameters.AddWithValue("?", targetLib)
+                        cmdLib.ExecuteNonQuery()
+                    End Using
+                Catch
+                End Try
+
+                For Each r As DataRow In rowsToProcess
+                    Dim status As String = r("Status").ToString()
+                    Dim fmt As String = r("Format").ToString()
+                    Dim title As String = r("Title").ToString().Trim()
+                    Dim author As String = r("Author").ToString().Trim()
+                    Dim category As String = r("Category").ToString().Trim()
+                    Dim isbn As String = r("ISBN").ToString().Trim()
+                    Dim fp As String = r("FilePath").ToString().Trim()
+                    Dim fHash As String = r("FileHash").ToString().Trim()
+                    Dim fSize As Long = Convert.ToInt64(r("FileSizeBytes"))
+                    Dim existingId As Integer = Convert.ToInt32(r("ExistingBookID"))
+
+                    If String.IsNullOrEmpty(title) Then title = Path.GetFileNameWithoutExtension(fp)
+                    If String.IsNullOrEmpty(author) Then author = "Unknown Author"
+                    If String.IsNullOrEmpty(category) Then category = "Reference"
+
+                    ' Optional consolidation into central My K Library\eBooks\<Category>\ folder
+                    If chkConsolidateFiles.Checked AndAlso File.Exists(fp) Then
+                        Try
+                            Dim safeCat As String = Regex.Replace(category, "[\\/:*?""<>|]", "_")
+                            Dim centralDir As String = Path.Combine(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "eBooks"), safeCat)
+                            If Not Directory.Exists(centralDir) Then Directory.CreateDirectory(centralDir)
+                            Dim destPath As String = Path.Combine(centralDir, Path.GetFileName(fp))
+                            If Not fp.Equals(destPath, StringComparison.OrdinalIgnoreCase) Then
+                                If cmbConsolidateMode.SelectedIndex = 1 Then
+                                    If Not File.Exists(destPath) Then File.Move(fp, destPath)
+                                    fp = destPath
+                                Else
+                                    File.Copy(fp, destPath, True)
+                                    fp = destPath
+                                End If
+                            End If
+                        Catch
+                        End Try
+                    End If
+
+                    Dim catIdObj As Object = Program.EnsureCategoryId(conn, category)
+                    Dim linkStat As String = If(File.Exists(fp), "Linked", "Broken Link")
+
+                    If existingId > 0 Then
+                        ' Auto-Relink / Update existing record
+                        Dim sqlU As String = "UPDATE Books SET Title=?, Author=?, Genre=?, CategoryID=?, ISBN=?, BookFormat=?, FilePath=?, FileHash=?, FileSizeBytes=?, LinkStatus=?, IsEBook=True, EditedBy=? WHERE ID=?"
+                        Using cmdU As New OleDbCommand(sqlU, conn)
+                            cmdU.Parameters.AddWithValue("?", title)
+                            cmdU.Parameters.AddWithValue("?", author)
+                            cmdU.Parameters.AddWithValue("?", category)
+                            cmdU.Parameters.AddWithValue("?", catIdObj)
+                            cmdU.Parameters.AddWithValue("?", If(String.IsNullOrEmpty(isbn), DBNull.Value, isbn))
+                            cmdU.Parameters.AddWithValue("?", fmt)
+                            cmdU.Parameters.AddWithValue("?", fp)
+                            cmdU.Parameters.AddWithValue("?", fHash)
+                            cmdU.Parameters.AddWithValue("?", CInt(Math.Min(fSize, Integer.MaxValue)))
+                            cmdU.Parameters.AddWithValue("?", linkStat)
+                            cmdU.Parameters.AddWithValue("?", Program.SessionUser)
+                            cmdU.Parameters.AddWithValue("?", existingId)
+                            cmdU.ExecuteNonQuery()
+                        End Using
+                        relinkedCount += 1
+                    Else
+                        ' Insert new digital book record
+                        Dim sqlI As String = "INSERT INTO Books (Title, Author, Genre, CategoryID, ISBN, BookFormat, FilePath, FileHash, FileSizeBytes, LinkStatus, IsEBook, LibraryName, AddedBy) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, True, ?, ?)"
+                        Using cmdI As New OleDbCommand(sqlI, conn)
+                            cmdI.Parameters.AddWithValue("?", title)
+                            cmdI.Parameters.AddWithValue("?", author)
+                            cmdI.Parameters.AddWithValue("?", category)
+                            cmdI.Parameters.AddWithValue("?", catIdObj)
+                            cmdI.Parameters.AddWithValue("?", If(String.IsNullOrEmpty(isbn), DBNull.Value, isbn))
+                            cmdI.Parameters.AddWithValue("?", fmt)
+                            cmdI.Parameters.AddWithValue("?", fp)
+                            cmdI.Parameters.AddWithValue("?", fHash)
+                            cmdI.Parameters.AddWithValue("?", CInt(Math.Min(fSize, Integer.MaxValue)))
+                            cmdI.Parameters.AddWithValue("?", linkStat)
+                            cmdI.Parameters.AddWithValue("?", targetLib)
+                            cmdI.Parameters.AddWithValue("?", Program.SessionUser)
+                            cmdI.ExecuteNonQuery()
+                        End Using
+                        importedCount += 1
+                    End If
+
+                    r("Status") = "Linked (Saved)"
+                    r("Import") = False
+
+                    If chkSyncSupabase.Checked Then
+                        Program.SyncBookToSupabaseAsync(title, author, category, isbn, targetLib, fmt, fp, fHash, fSize, linkStat, "", "")
+                    End If
+                Next
+            End Using
+
+            Program.currentLibrary = targetLib
+            MessageBox.Show(String.Format("Digital Library updated successfully!" & vbCrLf & vbCrLf & "• Newly Imported eBooks: {0}" & vbCrLf & "• Auto-Relinked / Updated eBooks: {1}" & vbCrLf & "• Active Library: {2}", importedCount, relinkedCount, targetLib), "eBook Library Updated", MessageBoxButtons.OK, MessageBoxIcon.Information)
+        Catch ex As Exception
+            MessageBox.Show("Error importing eBooks: " & ex.Message, "Import Error", MessageBoxButtons.OK, MessageBoxIcon.Error)
+        Finally
+            btnImportSelected.Enabled = True
+            Me.Cursor = Cursors.Default
+        End Try
+    End Sub
+
+    Private Sub btnCopySelectedToFolder_Click(sender As Object, e As EventArgs)
+        If dtPreview.Rows.Count = 0 Then
+            MessageBox.Show("Please run a scan first so there are eBooks to copy.", "No Books Available", MessageBoxButtons.OK, MessageBoxIcon.Information)
+            Return
+        End If
+
+        dgvPreview.EndEdit()
+        Dim rowsToCopy As New List(Of DataRow)()
+        For Each r As DataRow In dtPreview.Rows
+            If CBool(r("Import")) Then rowsToCopy.Add(r)
+        Next
+
+        ' Fall back to highlighted rows when no rows are checked
+        If rowsToCopy.Count = 0 AndAlso dgvPreview.SelectedRows.Count > 0 Then
+            For Each dgvRow As DataGridViewRow In dgvPreview.SelectedRows
+                Dim drv As DataRowView = TryCast(dgvRow.DataBoundItem, DataRowView)
+                If drv IsNot Nothing AndAlso drv.Row IsNot Nothing AndAlso Not rowsToCopy.Contains(drv.Row) Then
+                    rowsToCopy.Add(drv.Row)
+                End If
+            Next
+        End If
+
+        If rowsToCopy.Count = 0 Then
+            MessageBox.Show("Please check at least one eBook (or select rows) to copy to a folder.", "No Books Selected", MessageBoxButtons.OK, MessageBoxIcon.Information)
+            Return
+        End If
+
+        Dim lastDest As String = Program.GetSetting("LastCopyDestFolder", "")
+        Using dlg As New FolderTreeDialog(rowsToCopy.Count, lastDest)
+            If dlg.ShowDialog(Me) <> DialogResult.OK Then Return
+
+            Dim destRoot As String = dlg.SelectedFolder
+            Program.SaveSetting("LastCopyDestFolder", destRoot)
+
+            Me.Cursor = Cursors.WaitCursor
+            btnCopySelectedToFolder.Enabled = False
+            pbScan.Style = ProgressBarStyle.Continuous
+            pbScan.Minimum = 0
+            pbScan.Maximum = rowsToCopy.Count
+            pbScan.Value = 0
+
+            Dim copiedCount As Integer = 0
+            Dim skippedCount As Integer = 0
+            Dim missingCount As Integer = 0
+            Dim errorList As New List(Of String)()
+
+            For i As Integer = 0 To rowsToCopy.Count - 1
+                Dim r As DataRow = rowsToCopy(i)
+                pbScan.Value = i + 1
+                Dim srcPath As String = r("FilePath").ToString().Trim()
+                Dim cat As String = r("Category").ToString().Trim()
+                If String.IsNullOrEmpty(cat) Then cat = "Uncategorized"
+
+                lblScanSummary.Text = String.Format("Copying eBooks ({0}/{1}): {2}...", i + 1, rowsToCopy.Count, Path.GetFileName(srcPath))
+                Application.DoEvents()
+
+                If String.IsNullOrEmpty(srcPath) OrElse Not File.Exists(srcPath) Then
+                    missingCount += 1
+                    Continue For
+                End If
+
+                Try
+                    Dim targetDir As String = destRoot
+                    If dlg.GroupByCategory Then
+                        Dim safeCat As String = Regex.Replace(cat, "[\\/:*?""<>|]", "_")
+                        targetDir = Path.Combine(destRoot, safeCat)
+                    End If
+                    If Not Directory.Exists(targetDir) Then Directory.CreateDirectory(targetDir)
+
+                    Dim srcDirNorm As String = Path.GetFullPath(Path.GetDirectoryName(srcPath)).TrimEnd("\"c)
+                    Dim dstDirNorm As String = Path.GetFullPath(targetDir).TrimEnd("\"c)
+                    If srcDirNorm.Equals(dstDirNorm, StringComparison.OrdinalIgnoreCase) Then
+                        skippedCount += 1
+                        Continue For
+                    End If
+
+                    Dim destPath As String = Program.GetUniqueDestPath(targetDir, Path.GetFileName(srcPath))
+                    File.Copy(srcPath, destPath, False)
+                    copiedCount += 1
+
+                    If dlg.UpdatePreviewPaths Then
+                        r("FilePath") = destPath
+                    End If
+                Catch ex As Exception
+                    errorList.Add(Path.GetFileName(srcPath) & ": " & ex.Message)
+                End Try
+            Next
+
+            btnCopySelectedToFolder.Enabled = True
+            Me.Cursor = Cursors.Default
+
+            lblScanSummary.Text = String.Format("Copy Complete: {0} copied, {1} skipped (already in folder), {2} missing, {3} errors.", copiedCount, skippedCount, missingCount, errorList.Count)
+
+            Dim msg As String = String.Format(
+                "Finished copying selected eBooks!" & vbCrLf & vbCrLf &
+                "• Destination: {0}" & vbCrLf &
+                "• Copied Files: {1}" & vbCrLf &
+                "• Skipped (Already There): {2}" & vbCrLf &
+                "• Missing Source Files: {3}" & vbCrLf &
+                "• Errors: {4}",
+                destRoot, copiedCount, skippedCount, missingCount, errorList.Count)
+
+            If errorList.Count > 0 Then
+                msg &= vbCrLf & vbCrLf & "First error: " & errorList(0)
+            End If
+
+            msg &= vbCrLf & vbCrLf & "Open the destination folder in Windows Explorer now?"
+            If MessageBox.Show(msg, "Copy Complete", MessageBoxButtons.YesNo, MessageBoxIcon.Information) = DialogResult.Yes Then
+                Try
+                    Process.Start("explorer.exe", """" & destRoot & """")
+                Catch
+                End Try
+            End If
+        End Using
+    End Sub
+End Class
 
 ' ======================================================================
+' CLASS: FolderTreeDialog
+' Description: Expandable PC Tree Folder Picker with inline 'New Subfolder'
+' creation for copying selected eBooks.
+' ======================================================================
+Public Class FolderTreeDialog
+    Inherits Form
+
+    Public Property SelectedFolder As String = ""
+    Public Property GroupByCategory As Boolean = False
+    Public Property UpdatePreviewPaths As Boolean = True
+
+    Private _itemCount As Integer
+    Private _initialFolder As String
+    Private tvFolders As TreeView
+    Private txtSelectedPath As TextBox
+    Private btnNewSubfolder As Button
+    Private chkGroupByCategory As CheckBox
+    Private chkUpdatePreviewPaths As CheckBox
+    Private btnConfirmCopy As Button
+    Private btnCancel As Button
+
+    Public Sub New(itemCount As Integer, Optional initialFolder As String = "")
+        _itemCount = itemCount
+        _initialFolder = If(initialFolder, "").Trim()
+        InitializeComponent()
+        PopulateRootTree()
+
+        Dim startPath As String = _initialFolder
+        If String.IsNullOrEmpty(startPath) OrElse Not Directory.Exists(startPath) Then
+            startPath = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments)
+        End If
+        txtSelectedPath.Text = startPath
+        SelectPathInTree(startPath)
+        ThemeManager.ApplyTheme(Me)
+    End Sub
+
+    Private Sub InitializeComponent()
+        Me.Text = "Copy Selected eBooks — Select Destination Folder"
+        Me.Size = New Size(640, 540)
+        Me.MinimumSize = New Size(520, 440)
+        Me.StartPosition = FormStartPosition.CenterParent
+        Me.Font = New Font("Segoe UI", Program.BaseFontSize)
+
+        Dim pnlTop As New Panel() With {
+            .Name = "pnlTopBanner",
+            .Dock = DockStyle.Top,
+            .Height = 62,
+            .BackColor = Color.FromArgb(30, 41, 59),
+            .Padding = New Padding(14, 10, 14, 10)
+        }
+        Me.Controls.Add(pnlTop)
+
+        Dim lblHead As New Label() With {
+            .Text = String.Format("📁 Copy {0} Selected eBook(s) to Folder", _itemCount),
+            .ForeColor = Color.White,
+            .Font = New Font("Segoe UI Semibold", 11.5F, FontStyle.Bold),
+            .Location = New Point(14, 8),
+            .AutoSize = True
+        }
+        pnlTop.Controls.Add(lblHead)
+
+        Dim lblSub As New Label() With {
+            .Text = "Browse your drives/folders below or click '➕ New Subfolder' to organize into a new folder.",
+            .ForeColor = Color.FromArgb(148, 163, 184),
+            .Font = New Font("Segoe UI", 8.5F),
+            .Location = New Point(16, 34),
+            .AutoSize = True
+        }
+        pnlTop.Controls.Add(lblSub)
+
+        Dim pnlBottom As New Panel() With {
+            .Dock = DockStyle.Bottom,
+            .Height = 98,
+            .Width = 624,
+            .BackColor = Color.FromArgb(241, 245, 249),
+            .Padding = New Padding(12, 8, 12, 8)
+        }
+        Me.Controls.Add(pnlBottom)
+
+        chkGroupByCategory = New CheckBox() With {
+            .Text = "Group copied files into <Category> subfolders",
+            .Checked = False,
+            .Location = New Point(14, 8),
+            .AutoSize = True
+        }
+        pnlBottom.Controls.Add(chkGroupByCategory)
+
+        chkUpdatePreviewPaths = New CheckBox() With {
+            .Text = "Update preview FilePath to the new copied location",
+            .Checked = True,
+            .Location = New Point(14, 32),
+            .AutoSize = True
+        }
+        pnlBottom.Controls.Add(chkUpdatePreviewPaths)
+
+        btnConfirmCopy = New Button() With {
+            .Text = String.Format("📋 Copy {0} File(s) Here", _itemCount),
+            .Location = New Point(pnlBottom.ClientSize.Width - 285, 56),
+            .Width = 175,
+            .Height = 32,
+            .Anchor = AnchorStyles.Top Or AnchorStyles.Right,
+            .FlatStyle = FlatStyle.Flat,
+            .BackColor = Color.FromArgb(22, 163, 74),
+            .ForeColor = Color.White,
+            .Font = New Font("Segoe UI Semibold", 9.0F, FontStyle.Bold),
+            .Cursor = Cursors.Hand
+        }
+        btnConfirmCopy.FlatAppearance.BorderSize = 0
+        AddHandler btnConfirmCopy.Click, AddressOf btnConfirmCopy_Click
+        pnlBottom.Controls.Add(btnConfirmCopy)
+
+        btnCancel = New Button() With {
+            .Text = "Cancel",
+            .Location = New Point(pnlBottom.ClientSize.Width - 102, 56),
+            .Width = 88,
+            .Height = 32,
+            .Anchor = AnchorStyles.Top Or AnchorStyles.Right,
+            .FlatStyle = FlatStyle.Flat,
+            .BackColor = Color.FromArgb(120, 144, 156),
+            .ForeColor = Color.White
+        }
+        btnCancel.FlatAppearance.BorderSize = 0
+        AddHandler btnCancel.Click, Sub()
+                                       Me.DialogResult = DialogResult.Cancel
+                                       Me.Close()
+                                   End Sub
+        pnlBottom.Controls.Add(btnCancel)
+
+        Dim pnlCenter As New Panel() With {
+            .Dock = DockStyle.Fill,
+            .Padding = New Padding(12, 8, 12, 8)
+        }
+        Me.Controls.Add(pnlCenter)
+
+        pnlTop.SendToBack()
+        pnlBottom.SendToBack()
+        pnlCenter.BringToFront()
+
+        Dim pnlPathBar As New Panel() With {
+            .Dock = DockStyle.Top,
+            .Height = 40,
+            .Width = 600
+        }
+        pnlCenter.Controls.Add(pnlPathBar)
+
+        Dim lblDest As New Label() With {
+            .Text = "Destination:",
+            .Location = New Point(0, 9),
+            .AutoSize = True,
+            .Font = New Font("Segoe UI Semibold", 9.0F, FontStyle.Bold)
+        }
+        pnlPathBar.Controls.Add(lblDest)
+
+        txtSelectedPath = New TextBox() With {
+            .Location = New Point(86, 6),
+            .Width = pnlPathBar.ClientSize.Width - 228,
+            .Anchor = AnchorStyles.Top Or AnchorStyles.Left Or AnchorStyles.Right
+        }
+        pnlPathBar.Controls.Add(txtSelectedPath)
+
+        btnNewSubfolder = New Button() With {
+            .Text = "➕ New Subfolder",
+            .Location = New Point(pnlPathBar.ClientSize.Width - 134, 4),
+            .Width = 134,
+            .Height = 28,
+            .Anchor = AnchorStyles.Top Or AnchorStyles.Right,
+            .FlatStyle = FlatStyle.Flat,
+            .BackColor = Color.FromArgb(37, 99, 235),
+            .ForeColor = Color.White,
+            .Font = New Font("Segoe UI Semibold", 8.5F, FontStyle.Bold),
+            .Cursor = Cursors.Hand
+        }
+        btnNewSubfolder.FlatAppearance.BorderSize = 0
+        AddHandler btnNewSubfolder.Click, AddressOf btnNewSubfolder_Click
+        pnlPathBar.Controls.Add(btnNewSubfolder)
+
+        tvFolders = New TreeView() With {
+            .Dock = DockStyle.Fill,
+            .HideSelection = False,
+            .ShowLines = True,
+            .ShowPlusMinus = True,
+            .ItemHeight = 24
+        }
+        AddHandler tvFolders.BeforeExpand, AddressOf tvFolders_BeforeExpand
+        AddHandler tvFolders.AfterSelect, AddressOf tvFolders_AfterSelect
+        pnlCenter.Controls.Add(tvFolders)
+
+        pnlPathBar.SendToBack()
+        tvFolders.BringToFront()
+    End Sub
+
+    Private Function IsRealFolderNode(n As TreeNode) As Boolean
+        If n Is Nothing OrElse n.Tag Is Nothing Then Return False
+        Dim t As String = n.Tag.ToString()
+        Return t <> "__ROOT__" AndAlso t <> "__DUMMY__"
+    End Function
+
+    Private Function HasSubDirectoriesSafe(dirPath As String) As Boolean
+        Try
+            For Each subDir As String In Directory.GetDirectories(dirPath)
+                Dim dName As String = Path.GetFileName(subDir)
+                If String.IsNullOrEmpty(dName) OrElse dName.StartsWith("$") Then Continue For
+                Return True
+            Next
+        Catch
+        End Try
+        Return False
+    End Function
+
+    Private Function CreateFolderNode(label As String, fullPath As String) As TreeNode
+        Dim node As New TreeNode(label) With {.Tag = fullPath}
+        If HasSubDirectoriesSafe(fullPath) Then
+            node.Nodes.Add(New TreeNode("Loading...") With {.Tag = "__DUMMY__"})
+        End If
+        Return node
+    End Function
+
+    Private Sub PopulateRootTree()
+        tvFolders.Nodes.Clear()
+
+        Dim quickNode As New TreeNode("⭐ Quick Access") With {.Tag = "__ROOT__"}
+        Dim docs As String = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments)
+        Dim desk As String = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)
+        Dim downloads As String = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads")
+
+        If Directory.Exists(desk) Then quickNode.Nodes.Add(CreateFolderNode("Desktop", desk))
+        If Directory.Exists(docs) Then quickNode.Nodes.Add(CreateFolderNode("Documents", docs))
+        If Directory.Exists(downloads) Then quickNode.Nodes.Add(CreateFolderNode("Downloads", downloads))
+        tvFolders.Nodes.Add(quickNode)
+        quickNode.Expand()
+
+        Dim pcNode As New TreeNode("💻 This PC") With {.Tag = "__ROOT__"}
+        For Each drv As DriveInfo In DriveInfo.GetDrives()
+            If drv.IsReady AndAlso (drv.DriveType = DriveType.Fixed OrElse drv.DriveType = DriveType.Removable OrElse drv.DriveType = DriveType.Network) Then
+                Dim volLabel As String = ""
+                Try
+                    volLabel = drv.VolumeLabel
+                Catch
+                End Try
+                Dim disp As String = If(String.IsNullOrEmpty(volLabel), drv.Name.TrimEnd("\"c), String.Format("{0} ({1})", volLabel, drv.Name.TrimEnd("\"c)))
+                pcNode.Nodes.Add(CreateFolderNode(disp, drv.RootDirectory.FullName))
+            End If
+        Next
+        tvFolders.Nodes.Add(pcNode)
+        pcNode.Expand()
+    End Sub
+
+    Private Sub PopulateSubFolders(parentNode As TreeNode, dirPath As String)
+        parentNode.Nodes.Clear()
+        Try
+            Dim dirs As New List(Of String)(Directory.GetDirectories(dirPath))
+            dirs.Sort(StringComparer.OrdinalIgnoreCase)
+            For Each subDir As String In dirs
+                Try
+                    Dim di As New DirectoryInfo(subDir)
+                    If di.Name.StartsWith("$") OrElse di.Name.Equals("System Volume Information", StringComparison.OrdinalIgnoreCase) Then Continue For
+                    If (di.Attributes And FileAttributes.System) = FileAttributes.System Then Continue For
+                    parentNode.Nodes.Add(CreateFolderNode(di.Name, di.FullName))
+                Catch
+                End Try
+            Next
+        Catch
+        End Try
+    End Sub
+
+    Private Sub tvFolders_BeforeExpand(sender As Object, e As TreeViewCancelEventArgs)
+        If Not IsRealFolderNode(e.Node) Then Return
+        If e.Node.Nodes.Count = 1 AndAlso e.Node.Nodes(0).Tag IsNot Nothing AndAlso e.Node.Nodes(0).Tag.ToString() = "__DUMMY__" Then
+            PopulateSubFolders(e.Node, e.Node.Tag.ToString())
+        End If
+    End Sub
+
+    Private Sub tvFolders_AfterSelect(sender As Object, e As TreeViewEventArgs)
+        If IsRealFolderNode(e.Node) Then
+            txtSelectedPath.Text = e.Node.Tag.ToString()
+        End If
+    End Sub
+
+    Private Sub SelectPathInTree(targetPath As String)
+        If String.IsNullOrEmpty(targetPath) OrElse Not Directory.Exists(targetPath) Then Return
+        Try
+            Dim fullNorm As String = Path.GetFullPath(targetPath)
+            Dim rootPath As String = Path.GetPathRoot(fullNorm)
+            If String.IsNullOrEmpty(rootPath) Then Return
+
+            Dim pcNode As TreeNode = Nothing
+            For Each topNode As TreeNode In tvFolders.Nodes
+                If topNode.Text.Contains("This PC") Then
+                    pcNode = topNode
+                    Exit For
+                End If
+            Next
+            If pcNode Is Nothing Then Return
+            pcNode.Expand()
+
+            Dim curNode As TreeNode = Nothing
+            For Each drvNode As TreeNode In pcNode.Nodes
+                If IsRealFolderNode(drvNode) AndAlso drvNode.Tag.ToString().Equals(rootPath, StringComparison.OrdinalIgnoreCase) Then
+                    curNode = drvNode
+                    Exit For
+                End If
+            Next
+            If curNode Is Nothing Then Return
+
+            Dim rel As String = fullNorm.Substring(rootPath.Length).Trim("\"c)
+            If Not String.IsNullOrEmpty(rel) Then
+                Dim segments As String() = rel.Split("\"c)
+                For Each seg As String In segments
+                    If curNode.Nodes.Count = 1 AndAlso curNode.Nodes(0).Tag IsNot Nothing AndAlso curNode.Nodes(0).Tag.ToString() = "__DUMMY__" Then
+                        PopulateSubFolders(curNode, curNode.Tag.ToString())
+                    End If
+                    curNode.Expand()
+                    Dim nextNode As TreeNode = Nothing
+                    For Each child As TreeNode In curNode.Nodes
+                        If IsRealFolderNode(child) AndAlso Path.GetFileName(child.Tag.ToString()).Equals(seg, StringComparison.OrdinalIgnoreCase) Then
+                            nextNode = child
+                            Exit For
+                        End If
+                    Next
+                    If nextNode Is Nothing Then Exit For
+                    curNode = nextNode
+                Next
+            End If
+
+            tvFolders.SelectedNode = curNode
+            curNode.EnsureVisible()
+        Catch
+        End Try
+    End Sub
+
+    Private Sub btnNewSubfolder_Click(sender As Object, e As EventArgs)
+        Dim baseDir As String = txtSelectedPath.Text.Trim()
+        If String.IsNullOrEmpty(baseDir) OrElse Not Directory.Exists(baseDir) Then
+            MessageBox.Show("Please select an existing parent folder first.", "Invalid Parent Folder", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+            Return
+        End If
+
+        Dim rawName As String = Interaction.InputBox(
+            "Enter a name for the new subfolder inside:" & vbCrLf & baseDir,
+            "Create New Subfolder",
+            "Selected eBooks")
+        If String.IsNullOrEmpty(rawName) OrElse String.IsNullOrEmpty(rawName.Trim()) Then Return
+
+        Dim cleanName As String = rawName.Trim()
+        For Each badChar As Char In Path.GetInvalidFileNameChars()
+            cleanName = cleanName.Replace(badChar, "_"c)
+        Next
+        If String.IsNullOrEmpty(cleanName) Then Return
+
+        Try
+            Dim newDir As String = Path.Combine(baseDir, cleanName)
+            If Not Directory.Exists(newDir) Then
+                Directory.CreateDirectory(newDir)
+            End If
+
+            ' Refresh selected node if it matches baseDir, then navigate tree to newDir
+            If IsRealFolderNode(tvFolders.SelectedNode) AndAlso tvFolders.SelectedNode.Tag.ToString().TrimEnd("\"c).Equals(baseDir.TrimEnd("\"c), StringComparison.OrdinalIgnoreCase) Then
+                PopulateSubFolders(tvFolders.SelectedNode, tvFolders.SelectedNode.Tag.ToString())
+                tvFolders.SelectedNode.Expand()
+            End If
+            txtSelectedPath.Text = newDir
+            SelectPathInTree(newDir)
+        Catch ex As Exception
+            MessageBox.Show("Could not create subfolder: " & ex.Message, "Folder Error", MessageBoxButtons.OK, MessageBoxIcon.Error)
+        End Try
+    End Sub
+
+    Private Sub btnConfirmCopy_Click(sender As Object, e As EventArgs)
+        Dim dest As String = txtSelectedPath.Text.Trim()
+        If String.IsNullOrEmpty(dest) Then
+            MessageBox.Show("Please select or enter a destination folder.", "Destination Required", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+            Return
+        End If
+
+        Try
+            If Not Directory.Exists(dest) Then
+                If MessageBox.Show("The folder does not exist yet:" & vbCrLf & dest & vbCrLf & vbCrLf & "Create it now?", "Create Folder", MessageBoxButtons.YesNo, MessageBoxIcon.Question) <> DialogResult.Yes Then
+                    Return
+                End If
+                Directory.CreateDirectory(dest)
+            End If
+            SelectedFolder = dest
+            GroupByCategory = chkGroupByCategory.Checked
+            UpdatePreviewPaths = chkUpdatePreviewPaths.Checked
+            Me.DialogResult = DialogResult.OK
+            Me.Close()
+        Catch ex As Exception
+            MessageBox.Show("Invalid destination folder: " & ex.Message, "Folder Error", MessageBoxButtons.OK, MessageBoxIcon.Error)
+        End Try
+    End Sub
+End Class
+' ======================================================================
 ' CLASS: BookEditorForm
-' Description: Large, tabbed popup dialog to add/edit books.
+' Description: Large, tabbed popup dialog to add/edit books (including Digital eBook & File Link tab).
 ' ======================================================================
 Public Class BookEditorForm
     Inherits Form
     Private _bookId As Integer
     Private tabCtrl As TabControl
     Private tpBasic As TabPage
+    Private tpDigital As TabPage
     Private tpAuthors As TabPage
     Private tpTech As TabPage
     Private tpDescCovers As TabPage
@@ -1779,6 +4107,17 @@ Public Class BookEditorForm
     Private txtISBN As TextBox
     Private txtSeries As TextBox
     Private txtCopyNum As TextBox
+
+    ' Digital eBook & File Link controls
+    Private cmbBookFormat As ComboBox
+    Private txtFilePath As TextBox
+    Private btnBrowseFile As Button
+    Private btnOpenFileInEditor As Button
+    Private btnOpenFolderInEditor As Button
+    Private txtExternalUrl As TextBox
+    Private lblFileHashVal As Label
+    Private lblFileSizeVal As Label
+    Private lblLinkStatusVal As Label
     
     ' Co-Authors controls
     Private txtCoAuthors As TextBox
@@ -1812,6 +4151,9 @@ Public Class BookEditorForm
     Private btnCancel As Button
     Private lblFormStatus As Label
 
+    Private _currentFileHash As String = ""
+    Private _currentFileSize As Long = 0
+
     Public Sub New(bookId As Integer)
         _bookId = bookId
         InitializeComponent()
@@ -1832,8 +4174,8 @@ Public Class BookEditorForm
     End Sub
     
     Private Sub InitializeComponent()
-        Me.Text = If(_bookId > 0, "Edit Book Details", "Add New Book")
-        Me.Size = New Size(850, 620)
+        Me.Text = If(_bookId > 0, "Edit Book & File Link Details", "Add New Book / eBook")
+        Me.Size = New Size(870, 630)
         Me.StartPosition = FormStartPosition.CenterParent
         Me.FormBorderStyle = FormBorderStyle.FixedDialog
         Me.MaximizeBox = False
@@ -1862,7 +4204,7 @@ Public Class BookEditorForm
         glBasic.Controls.Add(txtAuthor, 1, 1)
         
         glBasic.Controls.Add(New Label() With {.Text = "Category / Genre:", .Anchor = AnchorStyles.Left, .AutoSize = True}, 0, 2)
-        cmbCategory = New ComboBox() With {.Width = 250, .DropDownStyle = ComboBoxStyle.DropDownList}
+        cmbCategory = New ComboBox() With {.Width = 250, .DropDownStyle = ComboBoxStyle.DropDown}
         glBasic.Controls.Add(cmbCategory, 1, 2)
         
         glBasic.Controls.Add(New Label() With {.Text = "Publisher:", .Anchor = AnchorStyles.Left, .AutoSize = True}, 0, 3)
@@ -1891,8 +4233,93 @@ Public Class BookEditorForm
         
         tpBasic.Controls.Add(glBasic)
         tabCtrl.TabPages.Add(tpBasic)
+
+        ' Tab 2: Digital eBook & File Links
+        tpDigital = New TabPage("📱 Digital File & Links")
+        Dim pnlDig As New Panel() With {.Dock = DockStyle.Fill, .Padding = New Padding(20)}
+
+        pnlDig.Controls.Add(New Label() With {.Text = "Book Format:", .Location = New Point(20, 20), .AutoSize = True, .Font = New Font("Segoe UI Semibold", 9.5F, FontStyle.Bold)})
+        cmbBookFormat = New ComboBox() With {.Location = New Point(200, 17), .Width = 200, .DropDownStyle = ComboBoxStyle.DropDownList}
+        cmbBookFormat.Items.AddRange(New String() {"Physical", "PDF", "EPUB", "MOBI", "AZW3", "DJVU"})
+        cmbBookFormat.SelectedIndex = 0
+        pnlDig.Controls.Add(cmbBookFormat)
+
+        pnlDig.Controls.Add(New Label() With {.Text = "Local PC File Path:", .Location = New Point(20, 62), .AutoSize = True, .Font = New Font("Segoe UI Semibold", 9.5F, FontStyle.Bold)})
+        txtFilePath = New TextBox() With {.Location = New Point(20, 86), .Width = 650}
+        AddHandler txtFilePath.TextChanged, AddressOf UpdateDigitalFileState
+        pnlDig.Controls.Add(txtFilePath)
+
+        btnBrowseFile = New Button() With {
+            .Text = "📁 Browse PC...",
+            .Location = New Point(680, 84),
+            .Width = 130,
+            .Height = 28,
+            .BackColor = Color.FromArgb(37, 99, 235),
+            .ForeColor = Color.White,
+            .FlatStyle = FlatStyle.Flat
+        }
+        btnBrowseFile.FlatAppearance.BorderSize = 0
+        AddHandler btnBrowseFile.Click, AddressOf BrowseDigitalFileClick
+        pnlDig.Controls.Add(btnBrowseFile)
+
+        btnOpenFileInEditor = New Button() With {
+            .Text = "📖 Open Book in Reader",
+            .Location = New Point(20, 125),
+            .Width = 190,
+            .Height = 34,
+            .BackColor = Color.FromArgb(13, 148, 136),
+            .ForeColor = Color.White,
+            .FlatStyle = FlatStyle.Flat
+        }
+        btnOpenFileInEditor.FlatAppearance.BorderSize = 0
+        AddHandler btnOpenFileInEditor.Click, Sub()
+            If Not String.IsNullOrEmpty(txtFilePath.Text) AndAlso File.Exists(txtFilePath.Text) Then
+                Process.Start(txtFilePath.Text)
+            Else
+                MessageBox.Show("Local file not found at specified path.", "File Not Found")
+            End If
+        End Sub
+        pnlDig.Controls.Add(btnOpenFileInEditor)
+
+        btnOpenFolderInEditor = New Button() With {
+            .Text = "📂 Show in Windows Explorer",
+            .Location = New Point(220, 125),
+            .Width = 210,
+            .Height = 34,
+            .BackColor = Color.FromArgb(71, 85, 105),
+            .ForeColor = Color.White,
+            .FlatStyle = FlatStyle.Flat
+        }
+        btnOpenFolderInEditor.FlatAppearance.BorderSize = 0
+        AddHandler btnOpenFolderInEditor.Click, Sub()
+            If Not String.IsNullOrEmpty(txtFilePath.Text) AndAlso File.Exists(txtFilePath.Text) Then
+                Process.Start("explorer.exe", "/select,""" & txtFilePath.Text & """")
+            Else
+                MessageBox.Show("Local file not found at specified path.", "File Not Found")
+            End If
+        End Sub
+        pnlDig.Controls.Add(btnOpenFolderInEditor)
+
+        pnlDig.Controls.Add(New Label() With {.Text = "Cloud / Online Reader URL (Optional):", .Location = New Point(20, 180), .AutoSize = True, .Font = New Font("Segoe UI Semibold", 9.5F, FontStyle.Bold)})
+        txtExternalUrl = New TextBox() With {.Location = New Point(20, 204), .Width = 650}
+        pnlDig.Controls.Add(txtExternalUrl)
+
+        Dim pnlMetaBox As New Panel() With {
+            .Location = New Point(20, 255),
+            .Size = New Size(790, 110),
+            .BorderStyle = BorderStyle.FixedSingle
+        }
+        pnlDig.Controls.Add(pnlMetaBox)
+
+        lblLinkStatusVal = New Label() With {.Text = "Link Status: Physical Book", .Location = New Point(15, 14), .AutoSize = True, .Font = New Font("Segoe UI Semibold", 9.5F, FontStyle.Bold)}
+        lblFileSizeVal = New Label() With {.Text = "File Size: —", .Location = New Point(15, 44), .AutoSize = True}
+        lblFileHashVal = New Label() With {.Text = "SHA-256 Fingerprint: —", .Location = New Point(15, 72), .AutoSize = True, .ForeColor = Color.DimGray}
+        pnlMetaBox.Controls.AddRange(New Control() {lblLinkStatusVal, lblFileSizeVal, lblFileHashVal})
+
+        tpDigital.Controls.Add(pnlDig)
+        tabCtrl.TabPages.Add(tpDigital)
         
-        ' Tab 2: Co-Authors
+        ' Tab 3: Co-Authors
         tpAuthors = New TabPage("Co-Authors")
         Dim pnlAuthors As New Panel() With {.Dock = DockStyle.Fill, .Padding = New Padding(15)}
         Dim lblCo As New Label() With {.Text = "Co-Authors Text (comma separated):", .Location = New Point(15, 10), .AutoSize = True}
@@ -1924,7 +4351,7 @@ Public Class BookEditorForm
         tpAuthors.Controls.Add(pnlAuthors)
         tabCtrl.TabPages.Add(tpAuthors)
         
-        ' Tab 3: Tech details
+        ' Tab 4: Tech details
         tpTech = New TabPage("Technical Details")
         Dim glTech As New TableLayoutPanel() With {
             .ColumnCount = 2, .RowCount = 6,
@@ -1961,7 +4388,7 @@ Public Class BookEditorForm
         tpTech.Controls.Add(glTech)
         tabCtrl.TabPages.Add(tpTech)
         
-        ' Tab 4: Description & Covers
+        ' Tab 5: Description & Covers
         tpDescCovers = New TabPage("Description & Covers")
         Dim pnlDescCovers As New Panel() With {.Dock = DockStyle.Fill, .Padding = New Padding(15)}
         
@@ -1986,7 +4413,6 @@ Public Class BookEditorForm
         AddHandler btnBrowseBack.Click, Sub() BrowseImage(txtBackPath, pbBack)
         pnlDescCovers.Controls.Add(btnBrowseBack)
         
-        ' PictureBoxes for preview
         pbCover = New PictureBox() With {.Location = New Point(440, 20), .Width = 160, .Height = 220, .BorderStyle = BorderStyle.FixedSingle, .SizeMode = PictureBoxSizeMode.Zoom}
         pnlDescCovers.Controls.Add(pbCover)
         Dim lblCoverPrev As New Label() With {.Text = "Front Cover Preview", .Location = New Point(440, 245), .Width = 160, .TextAlign = ContentAlignment.MiddleCenter}
@@ -2000,7 +4426,7 @@ Public Class BookEditorForm
         tpDescCovers.Controls.Add(pnlDescCovers)
         tabCtrl.TabPages.Add(tpDescCovers)
         
-        ' Tab 5: Scanner / Lookup
+        ' Tab 6: Scanner / Lookup
         tpLookup = New TabPage("ISBN Scanner / Lookup")
         Dim pnlLookup As New Panel() With {.Dock = DockStyle.Fill, .Padding = New Padding(20)}
         Dim lblScan As New Label() With {.Text = "Enter or Scan ISBN (10 or 13 digits):", .Location = New Point(20, 20), .AutoSize = True, .Font = New Font("Segoe UI", 11, FontStyle.Bold)}
@@ -2047,10 +4473,7 @@ Public Class BookEditorForm
         tpLookup.Controls.Add(pnlLookup)
         tabCtrl.TabPages.Add(tpLookup)
         
-        ' Main container panel for tabs
-        Dim pnlMain As New Panel() With {
-            .Dock = DockStyle.Fill
-        }
+        Dim pnlMain As New Panel() With {.Dock = DockStyle.Fill}
         pnlMain.Controls.Add(tabCtrl)
         Me.Controls.Add(pnlMain)
         
@@ -2072,7 +4495,7 @@ Public Class BookEditorForm
         
         btnSave = New Button() With {
             .Text = "💾 Save Changes",
-            .Location = New Point(610, 10),
+            .Location = New Point(620, 10),
             .Width = 130,
             .Height = 30,
             .BackColor = Color.FromArgb(46, 125, 50),
@@ -2085,7 +4508,7 @@ Public Class BookEditorForm
         
         btnCancel = New Button() With {
             .Text = "Cancel",
-            .Location = New Point(750, 10),
+            .Location = New Point(760, 10),
             .Width = 80,
             .Height = 30,
             .BackColor = Color.FromArgb(120, 144, 156),
@@ -2095,6 +4518,46 @@ Public Class BookEditorForm
         btnCancel.FlatAppearance.BorderSize = 0
         AddHandler btnCancel.Click, Sub() Me.Close()
         pnlFooter.Controls.Add(btnCancel)
+    End Sub
+
+    Private Sub BrowseDigitalFileClick(sender As Object, e As EventArgs)
+        Using ofd As New OpenFileDialog()
+            ofd.Title = "Select Local eBook File"
+            ofd.Filter = "eBook Files (*.pdf;*.epub;*.mobi;*.azw3;*.djvu)|*.pdf;*.epub;*.mobi;*.azw3;*.djvu|All Files (*.*)|*.*"
+            If ofd.ShowDialog() = DialogResult.OK Then
+                txtFilePath.Text = ofd.FileName
+                Dim ext As String = Path.GetExtension(ofd.FileName).TrimStart("."c).ToUpper()
+                If cmbBookFormat.Items.Contains(ext) Then
+                    cmbBookFormat.SelectedItem = ext
+                End If
+                If String.IsNullOrEmpty(txtTitle.Text.Trim()) Then
+                    txtTitle.Text = Path.GetFileNameWithoutExtension(ofd.FileName).Replace("_", " ")
+                End If
+            End If
+        End Using
+    End Sub
+
+    Private Sub UpdateDigitalFileState(sender As Object, e As EventArgs)
+        Dim fp As String = txtFilePath.Text.Trim()
+        If String.IsNullOrEmpty(fp) Then
+            lblLinkStatusVal.Text = "Link Status: Physical / No Local File"
+            lblLinkStatusVal.ForeColor = Color.Gray
+            lblFileSizeVal.Text = "File Size: —"
+            lblFileHashVal.Text = "SHA-256 Fingerprint: —"
+            _currentFileHash = ""
+            _currentFileSize = 0
+        ElseIf File.Exists(fp) Then
+            Dim fi As New FileInfo(fp)
+            _currentFileSize = fi.Length
+            _currentFileHash = Program.ComputeFastFileHash(fp)
+            lblLinkStatusVal.Text = "Link Status: 🟢 Linked (File Exists on PC)"
+            lblLinkStatusVal.ForeColor = Color.FromArgb(22, 101, 52)
+            lblFileSizeVal.Text = "File Size: " & Program.FormatFileSize(_currentFileSize)
+            lblFileHashVal.Text = "SHA-256 Fingerprint: " & _currentFileHash
+        Else
+            lblLinkStatusVal.Text = "Link Status: 🔴 Broken Link (File Not Found)"
+            lblLinkStatusVal.ForeColor = Color.FromArgb(185, 28, 28)
+        End If
     End Sub
     
     Private Sub LoadCategories()
@@ -2148,6 +4611,21 @@ Public Class BookEditorForm
                         txtDescription.Text = reader("Description").ToString()
                         txtCoverPath.Text = reader("CoverPath").ToString()
                         txtBackPath.Text = reader("BackPath").ToString()
+
+                        Try
+                            Dim fmt As String = If(reader("BookFormat") Is DBNull.Value, "Physical", reader("BookFormat").ToString())
+                            If cmbBookFormat.Items.Contains(fmt) Then
+                                cmbBookFormat.SelectedItem = fmt
+                            Else
+                                cmbBookFormat.SelectedIndex = 0
+                            End If
+                            txtFilePath.Text = If(reader("FilePath") Is DBNull.Value, "", reader("FilePath").ToString())
+                            txtExternalUrl.Text = If(reader("ExternalUrl") Is DBNull.Value, "", reader("ExternalUrl").ToString())
+                            If String.IsNullOrEmpty(txtExternalUrl.Text) AndAlso reader("ReadingUrl") IsNot DBNull.Value Then
+                                txtExternalUrl.Text = reader("ReadingUrl").ToString()
+                            End If
+                        Catch
+                        End Try
                         
                         Dim catIdVal = reader("CategoryID")
                         If catIdVal IsNot Nothing AndAlso catIdVal IsNot DBNull.Value Then
@@ -2160,23 +4638,16 @@ Public Class BookEditorForm
                             Next
                         End If
                         
-                        ' If category is not selected by ID, try selecting by Genre text matching
                         If cmbCategory.SelectedIndex = -1 Then
                             Dim genreVal = reader("Genre").ToString()
                             If Not String.IsNullOrEmpty(genreVal) Then
-                                For Each item As CategoryItem In cmbCategory.Items
-                                    If item.CategoryName.Equals(genreVal, StringComparison.OrdinalIgnoreCase) Then
-                                        cmbCategory.SelectedItem = item
-                                        Exit For
-                                    End If
-                                Next
+                                cmbCategory.Text = genreVal
                             End If
                         End If
                         
                         lblFormStatus.Text = "Mode: Editing Book ID " & _bookId
                         lblFormStatus.ForeColor = Color.FromArgb(30, 136, 229)
                         
-                        ' Load images
                         Program.LoadImageSafe(pbCover, txtCoverPath.Text)
                         Program.LoadImageSafe(pbBack, txtBackPath.Text)
                     End If
@@ -2215,6 +4686,10 @@ Public Class BookEditorForm
         btnGoogleLookup.Enabled = False
         btnGeminiLookup.Enabled = False
         txtScannerInput.ReadOnly = True
+        cmbBookFormat.Enabled = False
+        txtFilePath.ReadOnly = True
+        btnBrowseFile.Enabled = False
+        txtExternalUrl.ReadOnly = True
         btnSave.Enabled = False
     End Sub
     
@@ -2257,7 +4732,6 @@ Public Class BookEditorForm
                 End Using
             End Using
             
-            ' Fallback to ISBNSearch.org scraping
             If Not found Then
                 lblLookupStatus.Text = "Google Books failed. Trying fallback scraping..."
                 Dim url As String = "https://isbnsearch.org/isbn/" & isbn
@@ -2309,7 +4783,6 @@ Public Class BookEditorForm
             Return
         End If
         
-        ' Retrieve or prompt for API key
         Dim apiKey As String = ""
         Try
             Using conn As New OleDbConnection(Program.connString)
@@ -2325,21 +4798,7 @@ Public Class BookEditorForm
             Dim keyPrompt = "Enter your Gemini API Key (from aistudio.google.com). It will be saved for future lookups:"
             apiKey = Interaction.InputBox(keyPrompt, "Gemini API Key Required", "")
             If String.IsNullOrEmpty(apiKey) Then Return
-            
-            ' Save key
-            Try
-                Using conn As New OleDbConnection(Program.connString)
-                    conn.Open()
-                    Dim cmdU As New OleDbCommand("UPDATE Settings SET SettingValue = ? WHERE KeyName = 'GeminiApiKey'", conn)
-                    cmdU.Parameters.AddWithValue("?", apiKey)
-                    If cmdU.ExecuteNonQuery() = 0 Then
-                        Dim cmdI As New OleDbCommand("INSERT INTO Settings (KeyName, SettingValue) VALUES ('GeminiApiKey', ?)", conn)
-                        cmdI.Parameters.AddWithValue("?", apiKey)
-                        cmdI.ExecuteNonQuery()
-                    End If
-                End Using
-            Catch
-            End Try
+            Program.SaveSetting("GeminiApiKey", apiKey)
         End If
         
         Me.Cursor = Cursors.WaitCursor
@@ -2489,13 +4948,7 @@ Public Class BookEditorForm
             Return
         End If
         
-        Dim catIdVal As Object = DBNull.Value
-        Dim genreStr As String = ""
-        If cmbCategory.SelectedItem IsNot Nothing Then
-            Dim catItem = DirectCast(cmbCategory.SelectedItem, CategoryItem)
-            catIdVal = catItem.CatID
-            genreStr = catItem.CategoryName
-        End If
+        Dim genreStr As String = cmbCategory.Text.Trim()
         
         Dim pagesVal As Object = DBNull.Value
         Dim pubYearVal As Object = DBNull.Value
@@ -2508,7 +4961,6 @@ Public Class BookEditorForm
         Dim tempCopy As Integer
         If Integer.TryParse(txtCopyNum.Text.Trim(), tempCopy) Then copyNumVal = tempCopy
         
-        ' Ensure local images for URLs if applicable
         Dim localCoverPath = txtCoverPath.Text.Trim()
         Dim localBackPath = txtBackPath.Text.Trim()
         Dim isbnStr = txtISBN.Text.Trim()
@@ -2519,13 +4971,25 @@ Public Class BookEditorForm
         If localBackPath.StartsWith("http") Then
             localBackPath = Program.EnsureLocalImage(_bookId, localBackPath, "back")
         End If
+
+        Dim bookFormatStr As String = If(cmbBookFormat.SelectedItem IsNot Nothing, cmbBookFormat.SelectedItem.ToString(), "Physical")
+        Dim filePathStr As String = txtFilePath.Text.Trim()
+        Dim externalUrlStr As String = txtExternalUrl.Text.Trim()
+        Dim isEbookBit As Boolean = (bookFormatStr <> "Physical" OrElse Not String.IsNullOrEmpty(filePathStr) OrElse Not String.IsNullOrEmpty(externalUrlStr))
+        Dim linkStatusStr As String = "Physical"
+        If Not String.IsNullOrEmpty(filePathStr) Then
+            linkStatusStr = If(File.Exists(filePathStr), "Linked", "Broken Link")
+        ElseIf Not String.IsNullOrEmpty(externalUrlStr) Then
+            linkStatusStr = "CloudOnly"
+        End If
         
         Try
             Using conn As New OleDbConnection(Program.connString)
                 conn.Open()
+                Dim catIdVal As Object = Program.EnsureCategoryId(conn, genreStr)
+
                 If _bookId = 0 Then
-                    ' INSERT
-                    Dim sql = "INSERT INTO Books (Title, Author, Author2, Author3, Author4, Author5, Author6, Author7, Author8, Author9, Author10, CoAuthors, Pages, PubYear, Publisher, ISBN, CopyNum, Series, CoverPath, BackPath, Genre, Description, Language, Weight, Dimensions, LCCN, OCLC, Subjects, AddedBy, CategoryID, LibraryName) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                    Dim sql = "INSERT INTO Books (Title, Author, Author2, Author3, Author4, Author5, Author6, Author7, Author8, Author9, Author10, CoAuthors, Pages, PubYear, Publisher, ISBN, CopyNum, Series, CoverPath, BackPath, Genre, Description, Language, Weight, Dimensions, LCCN, OCLC, Subjects, AddedBy, CategoryID, LibraryName, BookFormat, FilePath, FileHash, FileSizeBytes, LinkStatus, ExternalUrl, ReadingUrl, IsEBook) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                     Using cmd As New OleDbCommand(sql, conn)
                         cmd.Parameters.AddWithValue("?", titleStr)
                         cmd.Parameters.AddWithValue("?", authorStr)
@@ -2552,12 +5016,20 @@ Public Class BookEditorForm
                         cmd.Parameters.AddWithValue("?", Program.SessionUser)
                         cmd.Parameters.AddWithValue("?", catIdVal)
                         cmd.Parameters.AddWithValue("?", Program.currentLibrary)
+                        cmd.Parameters.AddWithValue("?", bookFormatStr)
+                        cmd.Parameters.AddWithValue("?", If(String.IsNullOrEmpty(filePathStr), DBNull.Value, filePathStr))
+                        cmd.Parameters.AddWithValue("?", If(String.IsNullOrEmpty(_currentFileHash), DBNull.Value, _currentFileHash))
+                        cmd.Parameters.AddWithValue("?", CInt(Math.Min(_currentFileSize, Integer.MaxValue)))
+                        cmd.Parameters.AddWithValue("?", linkStatusStr)
+                        cmd.Parameters.AddWithValue("?", If(String.IsNullOrEmpty(externalUrlStr), DBNull.Value, externalUrlStr))
+                        cmd.Parameters.AddWithValue("?", If(String.IsNullOrEmpty(externalUrlStr), DBNull.Value, externalUrlStr))
+                        cmd.Parameters.AddWithValue("?", isEbookBit)
                         cmd.ExecuteNonQuery()
                     End Using
+                    Program.SyncBookToSupabaseAsync(titleStr, authorStr, genreStr, isbnStr, Program.currentLibrary, bookFormatStr, filePathStr, _currentFileHash, _currentFileSize, linkStatusStr, externalUrlStr, txtCoverPath.Text.Trim())
                     MessageBox.Show("New book successfully added!", "Added Successfully", MessageBoxButtons.OK, MessageBoxIcon.Information)
                 Else
-                    ' UPDATE
-                    Dim sql = "UPDATE Books SET Title=?, Author=?, Author2=?, Author3=?, Author4=?, Author5=?, Author6=?, Author7=?, Author8=?, Author9=?, Author10=?, CoAuthors=?, Pages=?, PubYear=?, Publisher=?, ISBN=?, CopyNum=?, Series=?, CoverPath=?, BackPath=?, Genre=?, Description=?, Language=?, Weight=?, Dimensions=?, LCCN=?, OCLC=?, Subjects=?, EditedBy=?, CategoryID=? WHERE ID=?"
+                    Dim sql = "UPDATE Books SET Title=?, Author=?, Author2=?, Author3=?, Author4=?, Author5=?, Author6=?, Author7=?, Author8=?, Author9=?, Author10=?, CoAuthors=?, Pages=?, PubYear=?, Publisher=?, ISBN=?, CopyNum=?, Series=?, CoverPath=?, BackPath=?, Genre=?, Description=?, Language=?, Weight=?, Dimensions=?, LCCN=?, OCLC=?, Subjects=?, EditedBy=?, CategoryID=?, BookFormat=?, FilePath=?, FileHash=?, FileSizeBytes=?, LinkStatus=?, ExternalUrl=?, ReadingUrl=?, IsEBook=? WHERE ID=?"
                     Using cmd As New OleDbCommand(sql, conn)
                         cmd.Parameters.AddWithValue("?", titleStr)
                         cmd.Parameters.AddWithValue("?", authorStr)
@@ -2583,6 +5055,14 @@ Public Class BookEditorForm
                         cmd.Parameters.AddWithValue("?", If(String.IsNullOrEmpty(txtSubjects.Text), DBNull.Value, txtSubjects.Text.Trim()))
                         cmd.Parameters.AddWithValue("?", Program.SessionUser)
                         cmd.Parameters.AddWithValue("?", catIdVal)
+                        cmd.Parameters.AddWithValue("?", bookFormatStr)
+                        cmd.Parameters.AddWithValue("?", If(String.IsNullOrEmpty(filePathStr), DBNull.Value, filePathStr))
+                        cmd.Parameters.AddWithValue("?", If(String.IsNullOrEmpty(_currentFileHash), DBNull.Value, _currentFileHash))
+                        cmd.Parameters.AddWithValue("?", CInt(Math.Min(_currentFileSize, Integer.MaxValue)))
+                        cmd.Parameters.AddWithValue("?", linkStatusStr)
+                        cmd.Parameters.AddWithValue("?", If(String.IsNullOrEmpty(externalUrlStr), DBNull.Value, externalUrlStr))
+                        cmd.Parameters.AddWithValue("?", If(String.IsNullOrEmpty(externalUrlStr), DBNull.Value, externalUrlStr))
+                        cmd.Parameters.AddWithValue("?", isEbookBit)
                         cmd.Parameters.AddWithValue("?", _bookId)
                         cmd.ExecuteNonQuery()
                     End Using
@@ -2597,7 +5077,6 @@ Public Class BookEditorForm
         End Try
     End Sub
 End Class
-
 ' ======================================================================
 ' CLASS: LibraryManagerForm
 ' Description: Dialog to manage database libraries (CRUD + Merge).
@@ -2762,7 +5241,6 @@ Public Class LibraryManagerForm
         Try
             Using conn As New OleDbConnection(Program.connString)
                 conn.Open()
-                ' Insert new name in Libraries first
                 Try
                     Dim cmdI As New OleDbCommand("INSERT INTO Libraries (LibName) VALUES (?)", conn)
                     cmdI.Parameters.AddWithValue("?", newName)
@@ -2772,13 +5250,11 @@ Public Class LibraryManagerForm
                     Return
                 End Try
                 
-                ' Update books
                 Dim cmdU As New OleDbCommand("UPDATE Books SET LibraryName = ? WHERE LibraryName = ?", conn)
                 cmdU.Parameters.AddWithValue("?", newName)
                 cmdU.Parameters.AddWithValue("?", oldName)
                 cmdU.ExecuteNonQuery()
                 
-                ' Delete old library name
                 Dim cmdD As New OleDbCommand("DELETE FROM Libraries WHERE LibName = ?", conn)
                 cmdD.Parameters.AddWithValue("?", oldName)
                 cmdD.ExecuteNonQuery()
@@ -2802,7 +5278,6 @@ Public Class LibraryManagerForm
         
         Dim selectedLib = lstLibraries.SelectedItem.ToString()
         
-        ' Prevent deleting last library
         If lstLibraries.Items.Count <= 1 Then
             MessageBox.Show("Cannot delete the only remaining library in the database.", "Operation Cancelled")
             Return
@@ -2815,12 +5290,10 @@ Public Class LibraryManagerForm
         Try
             Using conn As New OleDbConnection(Program.connString)
                 conn.Open()
-                ' Delete books
                 Dim cmdB As New OleDbCommand("DELETE FROM Books WHERE LibraryName = ?", conn)
                 cmdB.Parameters.AddWithValue("?", selectedLib)
                 cmdB.ExecuteNonQuery()
                 
-                ' Delete library
                 Dim cmdL As New OleDbCommand("DELETE FROM Libraries WHERE LibName = ?", conn)
                 cmdL.Parameters.AddWithValue("?", selectedLib)
                 cmdL.ExecuteNonQuery()
@@ -2851,7 +5324,6 @@ Public Class LibraryManagerForm
         Dim targetLib = Interaction.InputBox("Enter the exact name of the destination library to merge books into:", "Merge Libraries", "").Trim()
         If String.IsNullOrEmpty(targetLib) OrElse targetLib = sourceLib Then Return
         
-        ' Verify target exists
         Dim targetExists = False
         For Each item In lstLibraries.Items
             If item.ToString().Equals(targetLib, StringComparison.OrdinalIgnoreCase) Then
@@ -3105,7 +5577,6 @@ Public Class SettingsForm
         
         tpUsers.Controls.Add(pnlUsers)
         
-        ' Hide Tab 4 if current role is not SuperAdmin
         If Program.SessionRole = "SuperAdmin" Then
             tabCtrl.TabPages.Add(tpUsers)
             LoadUsers()
@@ -3217,7 +5688,6 @@ Public Class SettingsForm
                 Dim count = 0
                 For Each item In booksToHarvest
                     Dim bid = item.Item1
-                    Dim isbn = item.Item2
                     Dim cp = item.Item3
                     Dim bp = item.Item4
                     
@@ -3256,7 +5726,6 @@ Public Class SettingsForm
         End Try
     End Sub
     
-    ' User Account Provisioning CRUD
     Private Sub LoadUsers()
         lstUsers.Items.Clear()
         Try
@@ -3348,4 +5817,3 @@ Public Class SettingsForm
         End If
     End Sub
 End Class
-

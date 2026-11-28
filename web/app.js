@@ -1,6 +1,6 @@
 /**
  * My K Library - Adaptive Web App (Desktop & Mobile)
- * Powered by Supabase Backend
+ * Powered by Supabase Backend & Integrated with Local PC eBook Scanner
  */
 
 // 1. Supabase Initialization
@@ -15,6 +15,7 @@ let allLibraries = [];
 let allCategories = [];
 let activeLibrary = "Default Library";
 let activeCategory = "";
+let activeFormatFilter = ""; // "", "EBOOKS", "PDF", "EPUB", "MOBI", "AZW3", "DJVU", "Physical"
 let searchQuery = "";
 let geminiApiKey = "";
 let html5QrScanner = null;
@@ -23,6 +24,9 @@ let fsCameraStream = null;
 let fsActiveMode = 'front';
 let fsFacingMode = 'environment';
 let fsIsTorchOn = false;
+let pcScannedItems = [];
+let pcScanSortCol = "";
+let pcScanSortAsc = true;
 let touchMode = localStorage.getItem("touchMode") === "true";
 if (localStorage.getItem("touchMode") === null && (navigator.maxTouchPoints > 0 || 'ontouchstart' in window)) {
   touchMode = true;
@@ -56,8 +60,8 @@ const categoryPills = document.getElementById("categoryPills");
 const bookModal = document.getElementById("bookModal");
 const bookForm = document.getElementById("bookForm");
 const modalBookTitle = document.getElementById("modalBookTitle");
-const scannerModal = document.getElementById("scannerModal");
 const librariesModal = document.getElementById("librariesModal");
+const pcScannerModal = document.getElementById("pcScannerModal");
 
 // Auth State & DOM Elements
 let currentUser = null;
@@ -148,7 +152,6 @@ async function checkBackendServerState() {
   
   const startTime = performance.now();
   try {
-    // Ping Supabase with lightweight parallel count queries
     const [booksRes, libsRes] = await Promise.all([
       sbClient.from("books").select("id", { count: "exact" }).limit(1),
       sbClient.from("libraries").select("name", { count: "exact" }).limit(1)
@@ -190,7 +193,6 @@ async function handleLogin(e) {
     return;
   }
 
-  // UI loading state
   btnLoginSubmit.disabled = true;
   btnLoginText.textContent = "Verifying...";
   btnLoginSpinner.style.display = "inline";
@@ -199,7 +201,6 @@ async function handleLogin(e) {
   try {
     let sessionUser = null;
 
-    // 1. Check SuperAdmin Master Account
     if (username.toLowerCase() === "admin" && password === "2026") {
       sessionUser = {
         username: "admin",
@@ -208,7 +209,6 @@ async function handleLogin(e) {
         loggedAt: Date.now()
       };
     } else {
-      // 2. Query Supabase app_users table
       const { data, error } = await sbClient
         .from("app_users")
         .select("id, username, password, full_name, role")
@@ -229,7 +229,6 @@ async function handleLogin(e) {
       };
     }
 
-    // Persist Session
     if (rememberMe && rememberMe.checked) {
       localStorage.setItem("k_library_user_session", JSON.stringify(sessionUser));
     } else {
@@ -283,7 +282,7 @@ async function loadLibraries() {
     allLibraries = data.map(d => d.name);
 
     if (allLibraries.length === 0) {
-      allLibraries = ["Default Library"];
+      allLibraries = ["Default Library", "Digital Library"];
     }
 
     renderLibrarySelectors();
@@ -297,6 +296,8 @@ function renderLibrarySelectors() {
   mobileLibrarySelect.innerHTML = "";
   const modalLibSelect = document.getElementById("bookLibrary");
   modalLibSelect.innerHTML = "";
+  const pcScanLibSelect = document.getElementById("pcScanTargetLibrary");
+  if (pcScanLibSelect) pcScanLibSelect.innerHTML = "";
 
   allLibraries.forEach(lib => {
     const opt1 = new Option(lib, lib, lib === activeLibrary, lib === activeLibrary);
@@ -305,6 +306,10 @@ function renderLibrarySelectors() {
     librarySelect.add(opt1);
     mobileLibrarySelect.add(opt2);
     modalLibSelect.add(opt3);
+    if (pcScanLibSelect) {
+      const opt4 = new Option(lib, lib, lib === "Digital Library" || lib === activeLibrary, lib === "Digital Library" || lib === activeLibrary);
+      pcScanLibSelect.add(opt4);
+    }
   });
 
   currentLibraryTitle.textContent = activeLibrary;
@@ -322,16 +327,12 @@ async function loadCategories() {
 }
 
 function renderCategories() {
-  // Sidebar list
   categoryList.innerHTML = `<div class="category-item ${activeCategory === '' ? 'active' : ''}" data-cat="">All Genres</div>`;
-  // Mobile pills
   categoryPills.innerHTML = `<button class="pill ${activeCategory === '' ? 'active' : ''}" data-cat="">All</button>`;
-  // Modal category dropdown
   const bookCategorySelect = document.getElementById("bookCategory");
   bookCategorySelect.innerHTML = `<option value="">-- None / Select Genre --</option>`;
 
   allCategories.forEach(cat => {
-    // Sidebar
     const item = document.createElement("div");
     item.className = `category-item ${activeCategory === cat.name ? 'active' : ''}`;
     item.textContent = cat.name;
@@ -339,7 +340,6 @@ function renderCategories() {
     item.onclick = () => selectCategory(cat.name);
     categoryList.appendChild(item);
 
-    // Pill
     const pill = document.createElement("button");
     pill.className = `pill ${activeCategory === cat.name ? 'active' : ''}`;
     pill.textContent = cat.name;
@@ -347,7 +347,6 @@ function renderCategories() {
     pill.onclick = () => selectCategory(cat.name);
     categoryPills.appendChild(pill);
 
-    // Modal
     const opt = new Option(cat.name, cat.name);
     bookCategorySelect.add(opt);
   });
@@ -401,12 +400,47 @@ function setupRealtimeSubscription() {
 }
 
 // ============================================================================
-// Filtering & Rendering
+// Book Format Helpers & Filtering
 // ============================================================================
+function getNormalizedBookFormat(b) {
+  const fmt = (b.book_format || b.ebook_format || "").toUpperCase();
+  if (fmt.includes("PDF")) return "PDF";
+  if (fmt.includes("EPUB")) return "EPUB";
+  if (fmt.includes("MOBI")) return "MOBI";
+  if (fmt.includes("AZW3")) return "AZW3";
+  if (fmt.includes("DJVU")) return "DJVU";
+  if (b.file_path) {
+    const ext = b.file_path.split(".").pop().toUpperCase();
+    if (["PDF", "EPUB", "MOBI", "AZW3", "DJVU"].includes(ext)) return ext;
+  }
+  if (b.is_ebook || b.reading_url || b.external_url || b.library_name === "E-Books Archive" || b.library_name === "Digital Library") {
+    return "PDF";
+  }
+  return "Physical";
+}
+
+function renderFormatBadgeHtml(b) {
+  const fmt = getNormalizedBookFormat(b);
+  if (fmt === "PDF") return `<span class="format-badge badge-pdf">📕 PDF</span>`;
+  if (fmt === "EPUB") return `<span class="format-badge badge-epub">📗 EPUB</span>`;
+  if (fmt === "MOBI") return `<span class="format-badge badge-mobi">📘 MOBI</span>`;
+  if (fmt === "AZW3") return `<span class="format-badge badge-azw3">📙 AZW3</span>`;
+  if (fmt === "DJVU") return `<span class="format-badge badge-djvu">📓 DJVU</span>`;
+  return `<span class="format-badge badge-physical">🏛️ Physical</span>`;
+}
+
 function getFilteredBooks() {
   return allBooks.filter(b => {
     const inLibrary = !b.library_name || b.library_name === activeLibrary;
     const inCategory = !activeCategory || b.genre === activeCategory;
+    const fmt = getNormalizedBookFormat(b);
+
+    let inFormat = true;
+    if (activeFormatFilter === "EBOOKS") {
+      inFormat = fmt !== "Physical";
+    } else if (activeFormatFilter) {
+      inFormat = fmt.toUpperCase() === activeFormatFilter.toUpperCase();
+    }
 
     let inSearch = true;
     if (searchQuery) {
@@ -417,10 +451,13 @@ function getFilteredBooks() {
       const isbn = (b.isbn || "").toLowerCase();
       const isbnClean = isbn.replace(/[-\s]/g, "");
       const desc = (b.description || "").toLowerCase();
-      inSearch = title.includes(q) || author.includes(q) || isbn.includes(q) || (qClean.length >= 3 && isbnClean.includes(qClean)) || desc.includes(q);
+      const fp = (b.file_path || "").toLowerCase();
+      inSearch = title.includes(q) || author.includes(q) || isbn.includes(q) ||
+                 (qClean.length >= 3 && isbnClean.includes(qClean)) ||
+                 desc.includes(q) || fp.includes(q) || fmt.toLowerCase().includes(q);
     }
 
-    return inLibrary && inCategory && inSearch;
+    return inLibrary && inCategory && inFormat && inSearch;
   });
 }
 
@@ -449,7 +486,7 @@ function renderFilteredCatalog() {
 
   const statEbooksCount = document.getElementById("statEbooksCount");
   if (statEbooksCount) {
-    const totalEbooks = allBooks.filter(b => b.is_ebook || b.reading_url || b.library_name === "E-Books Archive").length;
+    const totalEbooks = allBooks.filter(b => getNormalizedBookFormat(b) !== "Physical").length;
     statEbooksCount.textContent = totalEbooks;
   }
 
@@ -482,6 +519,36 @@ function renderFilteredCatalog() {
   }
 }
 
+window.openOrCopyLocalBook = async function(filePath, mode = "book") {
+  if (!filePath) return;
+  // If served via local desktop HTTP server (localhost:8080), trigger direct Windows launch
+  if (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1") {
+    try {
+      const res = await fetch(`/api/open-local?path=${encodeURIComponent(filePath)}&mode=${mode}`);
+      if (res.ok) return;
+    } catch (e) {}
+  }
+  try {
+    await navigator.clipboard.writeText(filePath);
+    alert(`Local PC Path copied to clipboard:\n\n${filePath}\n\n(Tip: In the Desktop App LibraryAppVB, clicking "Open Book" or "Open Folder" launches this file directly!)`);
+  } catch (e) {
+    prompt("Copy local PC file path:", filePath);
+  }
+};
+
+function renderBookLinkActionsHtml(book) {
+  const webUrl = book.external_url || (book.reading_url && book.reading_url.startsWith("http") ? book.reading_url : "");
+  const localPath = book.file_path || (book.reading_url && !book.reading_url.startsWith("http") ? book.reading_url : "");
+  let html = "";
+  if (webUrl) {
+    html += `<a href="${escapeHtml(webUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-read-link btn-sm" style="margin-right:4px;" title="Open Online Reader">📖 Read</a>`;
+  }
+  if (localPath) {
+    html += `<button type="button" class="btn btn-local-link btn-sm" style="margin-right:4px;" onclick="openOrCopyLocalBook('${escapeQuote(localPath)}', 'book')" title="Local PC File: ${escapeHtml(localPath)}">💻 Open PC File</button>`;
+  }
+  return html;
+}
+
 function renderTouchKioskGrid(books) {
   touchKioskGrid.innerHTML = "";
   books.forEach(book => {
@@ -492,8 +559,6 @@ function renderTouchKioskGrid(books) {
       ? `<img src="${escapeHtml(book.cover_path)}" alt="Cover" class="touch-card-cover" onerror="this.outerHTML='<div class=\\'touch-card-cover-placeholder\\'>📖</div>'">`
       : `<div class="touch-card-cover-placeholder">📖</div>`;
 
-    const isEbook = !!(book.is_ebook || book.reading_url || book.library_name === "E-Books Archive");
-
     card.innerHTML = `
       <div class="touch-card-cover-wrap" onclick="openEditBookModal(${book.id})">${coverHtml}</div>
       <div style="flex:1; display:flex; flex-direction:column; justify-content:space-between;">
@@ -501,14 +566,15 @@ function renderTouchKioskGrid(books) {
           <div class="touch-card-title" onclick="openEditBookModal(${book.id})">${escapeHtml(book.title)}</div>
           <div class="touch-card-author">${escapeHtml(book.author || "Unknown Author")}</div>
           <div class="touch-card-meta">
-            ${isEbook ? `<span class="ebook-badge">📱 ${escapeHtml(book.ebook_format || "E-Book")}</span>` : ""}
+            ${renderFormatBadgeHtml(book)}
             ${book.genre ? `<span class="category-tag">${escapeHtml(book.genre)}</span>` : ""}
             ${book.pub_year ? `<span style="font-size:0.82rem; color:var(--text-muted); font-weight:600;">${book.pub_year}</span>` : ""}
             ${book.isbn ? `<span class="isbn-pill">ISBN: ${escapeHtml(book.isbn)}</span>` : ""}
           </div>
+          ${book.file_path ? `<div class="file-path-chip" title="${escapeHtml(book.file_path)}">📁 ${escapeHtml(book.file_path)}</div>` : ""}
         </div>
         <div class="touch-card-actions">
-          ${book.reading_url ? `<a href="${escapeHtml(book.reading_url)}" target="_blank" rel="noopener noreferrer" class="btn btn-read-link" title="Open Free Reader">📖 Read Online</a>` : ""}
+          ${renderBookLinkActionsHtml(book)}
           <button class="btn btn-secondary btn-sm" onclick="openEditBookModal(${book.id})">✎ Edit</button>
           <button class="btn btn-secondary btn-sm" style="color:var(--danger);" onclick="deleteBook(${book.id}, '${escapeQuote(book.title)}')">✖</button>
         </div>
@@ -527,20 +593,20 @@ function renderDesktopGrid(books) {
       ? `<img src="${escapeHtml(book.cover_path)}" alt="Cover" class="table-cover" onerror="this.outerHTML='<div class=\\'table-cover-placeholder\\'>📖</div>'">`
       : `<div class="table-cover-placeholder">📖</div>`;
 
-    const isEbook = !!(book.is_ebook || book.reading_url || book.library_name === "E-Books Archive");
+    const fileLinkInfo = book.file_path
+      ? `<span class="file-path-pill" title="${escapeHtml(book.file_path)}" onclick="openOrCopyLocalBook('${escapeQuote(book.file_path)}', 'folder')">🟢 ${escapeHtml(book.file_path.split(/[\\/]/).pop())}</span>`
+      : (book.reading_url ? `<a href="${escapeHtml(book.reading_url)}" target="_blank" class="file-path-pill">🌐 Web Reader</a>` : "—");
 
     tr.innerHTML = `
       <td>${coverHtml}</td>
-      <td class="book-title-cell">
-        ${escapeHtml(book.title)}
-        ${isEbook ? `<span class="ebook-badge" style="margin-left:6px;">📱 ${escapeHtml(book.ebook_format || "E-Book")}</span>` : ""}
-      </td>
+      <td class="book-title-cell">${escapeHtml(book.title)}</td>
+      <td>${renderFormatBadgeHtml(book)}</td>
       <td>${escapeHtml(book.author || "—")}</td>
       <td>${book.genre ? `<span class="category-tag">${escapeHtml(book.genre)}</span>` : "—"}</td>
-      <td>${book.pub_year || "—"}</td>
+      <td>${fileLinkInfo}</td>
       <td>${book.isbn ? `<span class="isbn-pill">${escapeHtml(book.isbn)}</span>` : "—"}</td>
       <td style="text-align: right; white-space: nowrap;">
-        ${book.reading_url ? `<a href="${escapeHtml(book.reading_url)}" target="_blank" rel="noopener noreferrer" class="btn btn-read-link" style="margin-right:6px;" title="Open Free Online Reader">📖 Read Online</a>` : ""}
+        ${renderBookLinkActionsHtml(book)}
         <button class="btn btn-secondary btn-sm" onclick="openEditBookModal(${book.id})">✎ Edit</button>
         <button class="btn btn-secondary btn-sm" style="color:var(--danger);" onclick="deleteBook(${book.id}, '${escapeQuote(book.title)}')">✖</button>
       </td>
@@ -559,15 +625,13 @@ function renderMobileCards(books) {
       ? `<img src="${escapeHtml(book.cover_path)}" alt="Cover" class="card-cover" onerror="this.outerHTML='<div class=\\'card-cover-placeholder\\'>📖</div>'">`
       : `<div class="card-cover-placeholder">📖</div>`;
 
-    const isEbook = !!(book.is_ebook || book.reading_url || book.library_name === "E-Books Archive");
-
     card.innerHTML = `
       <div class="card-cover-wrap">${coverHtml}</div>
       <div class="card-body">
         <div>
           <div class="card-title">
             ${escapeHtml(book.title)}
-            ${isEbook ? `<span class="ebook-badge" style="margin-left:4px; font-size:0.7rem;">📱 ${escapeHtml(book.ebook_format || "E-Book")}</span>` : ""}
+            ${renderFormatBadgeHtml(book)}
           </div>
           <div class="card-author">${escapeHtml(book.author || "Unknown Author")}</div>
           <div class="card-meta-row">
@@ -577,7 +641,7 @@ function renderMobileCards(books) {
           </div>
         </div>
         <div class="card-actions-row">
-          ${book.reading_url ? `<a href="${escapeHtml(book.reading_url)}" target="_blank" rel="noopener noreferrer" class="btn btn-read-link" style="flex:1;">📖 Read Free</a>` : ""}
+          ${renderBookLinkActionsHtml(book)}
           <button class="btn btn-secondary btn-sm" onclick="openEditBookModal(${book.id})">✎ Edit</button>
           <button class="btn btn-secondary btn-sm" style="color:var(--danger);" onclick="deleteBook(${book.id}, '${escapeQuote(book.title)}')">Delete</button>
         </div>
@@ -591,7 +655,6 @@ function renderMobileCards(books) {
 // Event Listeners
 // ============================================================================
 function setupEventListeners() {
-  // Library switch
   librarySelect.addEventListener("change", (e) => {
     activeLibrary = e.target.value;
     mobileLibrarySelect.value = activeLibrary;
@@ -606,7 +669,6 @@ function setupEventListeners() {
     renderFilteredCatalog();
   });
 
-  // Search input
   searchInput.addEventListener("input", (e) => {
     searchQuery = e.target.value.trim();
     clearSearchBtn.style.display = searchQuery ? "block" : "none";
@@ -620,21 +682,28 @@ function setupEventListeners() {
     renderFilteredCatalog();
   });
 
-  // Mobile drawer toggle
+  // Format filter pills
+  document.querySelectorAll(".format-pill").forEach(pill => {
+    pill.addEventListener("click", () => {
+      document.querySelectorAll(".format-pill").forEach(p => p.classList.remove("active"));
+      pill.classList.add("active");
+      activeFormatFilter = pill.getAttribute("data-format") || "";
+      renderFilteredCatalog();
+    });
+  });
+
   const mobileMenuBtn = document.getElementById("mobileMenuBtn");
   const sidebar = document.getElementById("sidebar");
   mobileMenuBtn.addEventListener("click", () => {
     sidebar.classList.toggle("open");
   });
 
-  // Close sidebar on click outside in mobile
   document.addEventListener("click", (e) => {
     if (sidebar.classList.contains("open") && !sidebar.contains(e.target) && e.target !== mobileMenuBtn) {
       sidebar.classList.remove("open");
     }
   });
 
-  // Touch Mode toggles
   if (btnTouchToggle) btnTouchToggle.onclick = toggleTouchMode;
   if (btnSidebarTouch) {
     btnSidebarTouch.onclick = (e) => {
@@ -644,7 +713,6 @@ function setupEventListeners() {
   }
   window.addEventListener("resize", renderFilteredCatalog);
 
-  // Modal open triggers
   document.getElementById("btnTopAdd").onclick = openAddBookModal;
   document.getElementById("btnSidebarAdd").onclick = openAddBookModal;
   document.getElementById("btnEmptyAdd").onclick = openAddBookModal;
@@ -653,6 +721,54 @@ function setupEventListeners() {
   document.getElementById("btnTopScan").onclick = openScanHub;
   document.getElementById("btnSidebarScan").onclick = openScanHub;
   document.getElementById("navMobileScan").onclick = openScanHub;
+
+  // PC eBook Scanner Modal triggers
+  const btnTopPcScanner = document.getElementById("btnTopPcScanner");
+  if (btnTopPcScanner) btnTopPcScanner.onclick = openPcScannerModal;
+  const btnSidebarPcScanner = document.getElementById("btnSidebarPcScanner");
+  if (btnSidebarPcScanner) {
+    btnSidebarPcScanner.onclick = (e) => {
+      e.preventDefault();
+      openPcScannerModal();
+    };
+  }
+  const btnEmptyScanPc = document.getElementById("btnEmptyScanPc");
+  if (btnEmptyScanPc) btnEmptyScanPc.onclick = openPcScannerModal;
+
+  const pcScannerCloseBtn = document.getElementById("pcScannerCloseBtn");
+  if (pcScannerCloseBtn) pcScannerCloseBtn.onclick = closePcScannerModal;
+  const pcScannerCancelBtn = document.getElementById("pcScannerCancelBtn");
+  if (pcScannerCancelBtn) pcScannerCancelBtn.onclick = closePcScannerModal;
+
+  const btnPickPcFolder = document.getElementById("btnPickPcFolder");
+  const pcFolderInput = document.getElementById("pcFolderInput");
+  if (btnPickPcFolder && pcFolderInput) {
+    btnPickPcFolder.onclick = () => pcFolderInput.click();
+    pcFolderInput.onchange = handlePcFolderSelected;
+  }
+
+  const chkPcScanAll = document.getElementById("chkPcScanAll");
+  if (chkPcScanAll) {
+    chkPcScanAll.onchange = (e) => {
+      const checked = e.target.checked;
+      pcScannedItems.forEach(item => { item.selected = checked; });
+      renderPcScannerTable();
+    };
+  }
+
+  const btnEnrichPcScan = document.getElementById("btnEnrichPcScan");
+  if (btnEnrichPcScan) btnEnrichPcScan.onclick = enrichPcScannedBooks;
+
+  const btnImportPcScan = document.getElementById("btnImportPcScan");
+  if (btnImportPcScan) btnImportPcScan.onclick = importPcScannedBooks;
+
+  const btnCopyLocalPath = document.getElementById("btnCopyLocalPath");
+  if (btnCopyLocalPath) {
+    btnCopyLocalPath.onclick = () => {
+      const fp = document.getElementById("bookFilePath").value.trim();
+      if (fp) openOrCopyLocalBook(fp, "book");
+    };
+  }
 
   // Scan Hub Navigation & 4 Dedicated Methods
   const btnHubBack = document.getElementById("btnHubBack");
@@ -672,7 +788,6 @@ function setupEventListeners() {
   const cardLaunchMultiPage = document.getElementById("cardLaunchMultiPage");
   if (cardLaunchMultiPage) cardLaunchMultiPage.onclick = () => launchDedicatedAiCamera("page");
 
-  // Barcode Camera Controls (Way 1)
   const btnCloseBarcodeCam = document.getElementById("btnCloseBarcodeCam");
   if (btnCloseBarcodeCam) btnCloseBarcodeCam.onclick = closeBarcodeScanner;
 
@@ -688,13 +803,10 @@ function setupEventListeners() {
   document.getElementById("btnSidebarLibraries").onclick = openLibrariesModal;
   document.getElementById("navMobileLibs").onclick = openLibrariesModal;
 
-  // Modal close triggers
   document.getElementById("modalCloseBtn").onclick = closeBookModal;
   document.getElementById("modalCancelBtn").onclick = closeBookModal;
-  // scannerCloseBtn replaced by scanHubCloseBtn
   document.getElementById("librariesCloseBtn").onclick = closeLibrariesModal;
 
-  // Form tab switching inside Book Modal
   document.querySelectorAll(".form-tabs .tab-btn").forEach(btn => {
     btn.addEventListener("click", () => {
       document.querySelectorAll(".form-tabs .tab-btn").forEach(b => b.classList.remove("active"));
@@ -704,7 +816,6 @@ function setupEventListeners() {
     });
   });
 
-  // Live cover image preview
   const bookCoverUrl = document.getElementById("bookCoverUrl");
   const coverPreviewImg = document.getElementById("coverPreviewImg");
   bookCoverUrl.addEventListener("input", (e) => {
@@ -717,10 +828,8 @@ function setupEventListeners() {
     }
   });
 
-  // Save Book Form Submission
   bookForm.addEventListener("submit", handleSaveBook);
 
-  // Scanner Modal Buttons
   document.getElementById("btnTriggerGoogleLookup").onclick = () => {
     const isbn = document.getElementById("scanInputISBN").value.trim();
     if (!isbn) return alert("Please enter an ISBN first.");
@@ -733,18 +842,6 @@ function setupEventListeners() {
     performGeminiLookup(isbn);
   };
 
-
-  // Scanner Modal Buttons
-  const btnScanCoverAi = document.getElementById("btnScanCoverAi");
-  if (btnScanCoverAi) btnScanCoverAi.onclick = () => openFullscreenCamera("front");
-
-  const btnScanBackAi = document.getElementById("btnScanBackAi");
-  if (btnScanBackAi) btnScanBackAi.onclick = () => openFullscreenCamera("back");
-
-  const btnTriggerCoverScan = document.getElementById("btnTriggerCoverScan");
-  if (btnTriggerCoverScan) btnTriggerCoverScan.onclick = () => openFullscreenCamera("front");
-
-  // Covers & Scanned Pages UI Listeners
   const btnScanFrontCoverModal = document.getElementById("btnScanFrontCoverModal");
   if (btnScanFrontCoverModal) btnScanFrontCoverModal.onclick = () => openFullscreenCamera("front");
 
@@ -839,21 +936,11 @@ function setupEventListeners() {
     };
   }
 
-  // Fullscreen Camera Controls
   const btnDoneMultiPage = document.getElementById("btnDoneMultiPage");
   if (btnDoneMultiPage) btnDoneMultiPage.onclick = finishMultiPageScan;
 
   const btnCloseFullscreenCam = document.getElementById("btnCloseFullscreenCam");
   if (btnCloseFullscreenCam) btnCloseFullscreenCam.onclick = closeFullscreenCamera;
-
-  const btnModeFront = document.getElementById("btnModeFront");
-  if (btnModeFront) btnModeFront.onclick = () => { fsActiveMode = "front"; updateCameraModeUI(); };
-
-  const btnModeBack = document.getElementById("btnModeBack");
-  if (btnModeBack) btnModeBack.onclick = () => { fsActiveMode = "back"; updateCameraModeUI(); };
-
-  const btnModePage = document.getElementById("btnModePage");
-  if (btnModePage) btnModePage.onclick = () => { fsActiveMode = "page"; updateCameraModeUI(); };
 
   const btnToggleTorch = document.getElementById("btnToggleTorch");
   if (btnToggleTorch) btnToggleTorch.onclick = toggleTorch;
@@ -884,12 +971,6 @@ function setupEventListeners() {
           closeFullscreenCamera();
           closeScannerModal();
           openAddBookModal();
-          document.querySelectorAll(".form-tabs .tab-btn").forEach(b => b.classList.remove("active"));
-          document.querySelectorAll(".tab-panel").forEach(p => p.classList.remove("active"));
-          const tabMediaBtn = document.querySelector(".form-tabs .tab-btn[data-tab='tabMedia']");
-          if (tabMediaBtn) tabMediaBtn.classList.add("active");
-          const tabMediaPanel = document.getElementById("tabMedia");
-          if (tabMediaPanel) tabMediaPanel.classList.add("active");
           performCoverAiScan(base64);
         } else if (fsActiveMode === "back") {
           document.getElementById("bookBackUrl").value = dataUrl;
@@ -900,12 +981,6 @@ function setupEventListeners() {
           closeFullscreenCamera();
           closeScannerModal();
           openAddBookModal();
-          document.querySelectorAll(".form-tabs .tab-btn").forEach(b => b.classList.remove("active"));
-          document.querySelectorAll(".tab-panel").forEach(p => p.classList.remove("active"));
-          const tabMediaBtn = document.querySelector(".form-tabs .tab-btn[data-tab='tabMedia']");
-          if (tabMediaBtn) tabMediaBtn.classList.add("active");
-          const tabMediaPanel = document.getElementById("tabMedia");
-          if (tabMediaPanel) tabMediaPanel.classList.add("active");
           performBackCoverAiScan(base64);
         } else {
           currentBookPages.push({
@@ -920,22 +995,6 @@ function setupEventListeners() {
     };
   }
 
-  const btnViewScannedGallery = document.getElementById("btnViewScannedGallery");
-  if (btnViewScannedGallery) {
-    btnViewScannedGallery.onclick = () => {
-      closeFullscreenCamera();
-      closeScannerModal();
-      openAddBookModal();
-      document.querySelectorAll(".form-tabs .tab-btn").forEach(b => b.classList.remove("active"));
-      document.querySelectorAll(".tab-panel").forEach(p => p.classList.remove("active"));
-      const tabMediaBtn = document.querySelector(".form-tabs .tab-btn[data-tab='tabMedia']");
-      if (tabMediaBtn) tabMediaBtn.classList.add("active");
-      const tabMediaPanel = document.getElementById("tabMedia");
-      if (tabMediaPanel) tabMediaPanel.classList.add("active");
-    };
-  }
-
-  // Lightbox
   const btnCloseLightbox = document.getElementById("btnCloseLightbox");
   if (btnCloseLightbox) btnCloseLightbox.onclick = closeLightbox;
   const pageLightboxModal = document.getElementById("pageLightboxModal");
@@ -945,38 +1004,26 @@ function setupEventListeners() {
     };
   }
 
-
-  const btnUploadCoverAi = document.getElementById("btnUploadCoverAi");
-  const coverFileInput = document.getElementById("coverFileInput");
-  if (btnUploadCoverAi && coverFileInput) {
-    btnUploadCoverAi.onclick = () => coverFileInput.click();
-    coverFileInput.onchange = (e) => {
-      const file = e.target.files && e.target.files[0];
-      if (!file) return;
-      const reader = new FileReader();
-      reader.onload = (loadEvt) => {
-        const dataUrl = loadEvt.target.result;
-        const base64 = dataUrl.split(",")[1];
-        performCoverAiScan(base64);
-      };
-      reader.readAsDataURL(file);
-    };
-  }
-
-  // Create Library
   document.getElementById("btnCreateLib").onclick = handleCreateLibrary;
 
-  // E-Books Bookshelf Quick Navigation
+  const btnSidebarAllBooks = document.getElementById("btnSidebarAllBooks");
+  if (btnSidebarAllBooks) {
+    btnSidebarAllBooks.addEventListener("click", (e) => {
+      e.preventDefault();
+      activeFormatFilter = "";
+      document.querySelectorAll(".format-pill").forEach(p => p.classList.toggle("active", p.getAttribute("data-format") === ""));
+      document.querySelectorAll(".sidebar-nav .nav-item").forEach(i => i.classList.remove("active"));
+      btnSidebarAllBooks.classList.add("active");
+      renderFilteredCatalog();
+    });
+  }
+
   const btnSidebarEbooks = document.getElementById("btnSidebarEbooks");
   const statEbooksCard = document.getElementById("statEbooksCard");
   if (statEbooksCard) {
     statEbooksCard.addEventListener("click", () => {
-      activeLibrary = "E-Books Archive";
-      if (librarySelect) librarySelect.value = activeLibrary;
-      if (mobileLibrarySelect) mobileLibrarySelect.value = activeLibrary;
-      currentLibraryTitle.textContent = activeLibrary;
-      document.querySelectorAll(".sidebar-nav .nav-item").forEach(i => i.classList.remove("active"));
-      if (btnSidebarEbooks) btnSidebarEbooks.classList.add("active");
+      activeFormatFilter = "EBOOKS";
+      document.querySelectorAll(".format-pill").forEach(p => p.classList.toggle("active", p.getAttribute("data-format") === "EBOOKS"));
       renderFilteredCatalog();
     });
   }
@@ -984,17 +1031,14 @@ function setupEventListeners() {
   if (btnSidebarEbooks) {
     btnSidebarEbooks.addEventListener("click", (e) => {
       e.preventDefault();
-      activeLibrary = "E-Books Archive";
-      if (librarySelect) librarySelect.value = activeLibrary;
-      if (mobileLibrarySelect) mobileLibrarySelect.value = activeLibrary;
-      currentLibraryTitle.textContent = activeLibrary;
+      activeFormatFilter = "EBOOKS";
+      document.querySelectorAll(".format-pill").forEach(p => p.classList.toggle("active", p.getAttribute("data-format") === "EBOOKS"));
       document.querySelectorAll(".sidebar-nav .nav-item").forEach(i => i.classList.remove("active"));
       btnSidebarEbooks.classList.add("active");
       renderFilteredCatalog();
     });
   }
 
-  // Live Test Reading Link button in Book Modal
   const bookReadingUrl = document.getElementById("bookReadingUrl");
   const btnTestReadingUrl = document.getElementById("btnTestReadingUrl");
   if (bookReadingUrl && btnTestReadingUrl) {
@@ -1009,10 +1053,7 @@ function setupEventListeners() {
     });
   }
 
-  // Auth & Session Listeners
-  if (loginForm) {
-    loginForm.addEventListener("submit", handleLogin);
-  }
+  if (loginForm) loginForm.addEventListener("submit", handleLogin);
 
   if (btnTogglePassword && loginPassword) {
     btnTogglePassword.addEventListener("click", () => {
@@ -1022,9 +1063,6 @@ function setupEventListeners() {
     });
   }
 
-
-
-  // Backend State Refresh
   if (btnRefreshState) {
     btnRefreshState.addEventListener("click", () => {
       btnRefreshState.textContent = "⏳ Ping...";
@@ -1034,9 +1072,388 @@ function setupEventListeners() {
     });
   }
 
-  // Logout Handlers
   if (btnSidebarLogout) btnSidebarLogout.addEventListener("click", handleSignOut);
   if (btnTopLogout) btnTopLogout.addEventListener("click", handleSignOut);
+
+  const btnCopyPcScanToFolder = document.getElementById("btnCopyPcScanToFolder");
+  if (btnCopyPcScanToFolder) btnCopyPcScanToFolder.addEventListener("click", copyPcScannedToFolder);
+}
+
+// ============================================================================
+// PC eBook Folder Scanner & Digital Library Linker (Web Companion)
+// ============================================================================
+function openPcScannerModal() {
+  if (pcScannerModal) {
+    renderLibrarySelectors();
+    pcScannerModal.style.display = "flex";
+  }
+}
+
+function closePcScannerModal() {
+  if (pcScannerModal) pcScannerModal.style.display = "none";
+}
+
+async function computeBrowserFileHash(file) {
+  try {
+    const chunkSize = 65536;
+    const slice1 = await file.slice(0, Math.min(chunkSize, file.size)).arrayBuffer();
+    const hashBuf = await crypto.subtle.digest("SHA-256", slice1);
+    const hashArr = Array.from(new Uint8Array(hashBuf));
+    return file.size + "_" + hashArr.map(b => b.toString(16).padStart(2, "0")).join("");
+  } catch (e) {
+    return file.size + "_" + file.name;
+  }
+}
+
+function inferCategoryFromPathAndTitle(relPath, title) {
+  const parts = (relPath || "").split(/[\\/]/);
+  const parentFolder = parts.length > 1 ? parts[parts.length - 2] : "";
+  const combined = (parentFolder + " " + title).toLowerCase();
+
+  if (/python|java|c\+\+|c#|code|programming|software|algorithm|linux|sql|database|web|ai|machine learning/.test(combined)) return "Computers";
+  if (/physics|chemistry|biology|quantum|science|math|calculus/.test(combined)) return "Science";
+  if (/engineering|circuit|robotics|technology|network/.test(combined)) return "Technology";
+  if (/history|empire|war|civilization|تاريخ/.test(combined)) return "History";
+  if (/philosophy|ethics|فلسفة/.test(combined)) return "Philosophy";
+  if (/psychology|mind|habit|نفس/.test(combined)) return "Psychology";
+  if (/business|management|marketing|startup|leadership/.test(combined)) return "Business";
+  if (/economics|finance|investing|money/.test(combined)) return "Economics";
+  if (/medicine|anatomy|clinical|health|طب/.test(combined)) return "Medicine";
+  if (/novel|fiction|story|رواية|قصص/.test(combined)) return "Fiction";
+  if (/religion|islam|quran|fiqh|دين|تفسير/.test(combined)) return "Religion";
+  if (/literature|poetry|أدب|شعر/.test(combined)) return "Literature";
+
+  if (parentFolder && !/^(downloads|documents|desktop|books|ebooks|e-books|pdfs|pdf)$/i.test(parentFolder)) {
+    return parentFolder;
+  }
+  return "Reference";
+}
+
+async function handlePcFolderSelected(e) {
+  const files = Array.from(e.target.files || []);
+  if (files.length === 0) return;
+
+  const allowedFormats = Array.from(document.querySelectorAll(".pc-fmt-chk:checked")).map(c => c.value.toUpperCase());
+  const minBytes = (parseInt(document.getElementById("pcScanMinSizeKb").value) || 0) * 1024;
+  const excludeWords = (document.getElementById("pcScanExcludeWords").value || "")
+    .split(",")
+    .map(w => w.trim().toLowerCase())
+    .filter(Boolean);
+
+  const statusBanner = document.getElementById("pcScanStatusBanner");
+  statusBanner.textContent = `Scanning ${files.length} files in selected folder...`;
+
+  const existingByHash = new Map();
+  const existingByPath = new Map();
+  allBooks.forEach(b => {
+    if (b.file_hash) existingByHash.set(b.file_hash, b);
+    if (b.file_path) existingByPath.set(b.file_path.toLowerCase(), b);
+  });
+
+  pcScannedItems = [];
+
+  for (const file of files) {
+    const ext = (file.name.split(".").pop() || "").toUpperCase();
+    if (!allowedFormats.includes(ext)) continue;
+    if (file.size < minBytes) continue;
+
+    const baseName = file.name.replace(/\.[^/.]+$/, "");
+    const baseLower = baseName.toLowerCase();
+    if (excludeWords.some(kw => baseLower.includes(kw))) continue;
+
+    const relPath = file.webkitRelativePath || file.name;
+    const hash = await computeBrowserFileHash(file);
+
+    let cleanTitle = baseName.replace(/[_]/g, " ").trim();
+    let author = "Unknown Author";
+    let isbn = "";
+
+    const isbnMatch = cleanTitle.match(/(97[89][-\s]?\d{1,5}[-\s]?\d{1,7}[-\s]?\d{1,6}[-\s]?\d|\b\d{9}[\dXx]\b)/);
+    if (isbnMatch) {
+      isbn = isbnMatch[0].replace(/[-\s]/g, "");
+      cleanTitle = cleanTitle.replace(isbnMatch[0], "").trim();
+    }
+
+    if (cleanTitle.includes(" - ")) {
+      const sp = cleanTitle.split(" - ");
+      author = sp[0].trim();
+      cleanTitle = sp.slice(1).join(" - ").trim();
+    }
+
+    const category = inferCategoryFromPathAndTitle(relPath, cleanTitle);
+
+    let status = "New";
+    let selected = true;
+    let existingId = null;
+
+    if (existingByPath.has(relPath.toLowerCase())) {
+      status = "Already Linked";
+      selected = false;
+      existingId = existingByPath.get(relPath.toLowerCase()).id;
+    } else if (existingByHash.has(hash)) {
+      status = "Moved - Auto-Relink";
+      selected = true;
+      existingId = existingByHash.get(hash).id;
+    }
+
+    pcScannedItems.push({
+      selected,
+      status,
+      format: ext,
+      title: cleanTitle || baseName,
+      author,
+      category,
+      isbn,
+      sizeBytes: file.size,
+      sizeMb: file.size / 1048576,
+      sizeFormatted: (file.size / 1048576).toFixed(2) + " MB",
+      relPath,
+      hash,
+      existingId,
+      fileObj: file
+    });
+  }
+
+  const newCnt = pcScannedItems.filter(i => i.status === "New").length;
+  const movedCnt = pcScannedItems.filter(i => i.status.startsWith("Moved")).length;
+  const linkedCnt = pcScannedItems.filter(i => i.status === "Already Linked").length;
+  statusBanner.innerHTML = `✅ Found <strong>${pcScannedItems.length}</strong> eBooks (<strong>${newCnt}</strong> New, <strong>${movedCnt}</strong> Moved/Auto-Relinkable, <strong>${linkedCnt}</strong> Already Linked). Review or edit categories below before importing.`;
+
+  renderPcScannerTable();
+}
+
+function renderPcScannerTable() {
+  const tbody = document.getElementById("pcScanPreviewBody");
+  if (!tbody) return;
+  tbody.innerHTML = "";
+
+  if (pcScannedItems.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="9" style="text-align:center; color:#94a3b8; padding:28px;">No matching eBooks found in folder. Adjust filters or select another folder.</td></tr>`;
+    return;
+  }
+
+  pcScannedItems.forEach((item, idx) => {
+    const tr = document.createElement("tr");
+    const statusBadgeClass = item.status === "New"
+      ? "badge-status-new"
+      : (item.status.startsWith("Moved") ? "badge-status-moved" : "badge-status-linked");
+
+    tr.innerHTML = `
+      <td><input type="checkbox" ${item.selected ? "checked" : ""} onchange="pcScannedItems[${idx}].selected = this.checked"></td>
+      <td><span class="${statusBadgeClass}">${escapeHtml(item.status)}</span></td>
+      <td><span class="format-badge badge-${item.format.toLowerCase()}">${escapeHtml(item.format)}</span></td>
+      <td><input type="text" class="form-control form-control-sm" value="${escapeHtml(item.title)}" onchange="pcScannedItems[${idx}].title = this.value"></td>
+      <td><input type="text" class="form-control form-control-sm" value="${escapeHtml(item.author)}" onchange="pcScannedItems[${idx}].author = this.value"></td>
+      <td><input type="text" class="form-control form-control-sm" value="${escapeHtml(item.category)}" onchange="pcScannedItems[${idx}].category = this.value"></td>
+      <td style="font-size:0.78rem; color:#64748b;">${item.sizeFormatted}</td>
+      <td style="font-size:0.76rem; color:#475569; max-width:210px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(item.relPath)}">${escapeHtml(item.relPath)}</td>
+      <td><button type="button" class="btn btn-secondary btn-sm" onclick="previewLocalScannedFile(${idx})">📖 Open</button></td>
+    `;
+    tbody.appendChild(tr);
+  });
+}
+
+window.previewLocalScannedFile = function(idx) {
+  const item = pcScannedItems[idx];
+  if (!item || !item.fileObj) return;
+  const blobUrl = URL.createObjectURL(item.fileObj);
+  window.open(blobUrl, "_blank");
+};
+
+window.sortPcScannerBy = function(col) {
+  if (pcScanSortCol === col) {
+    pcScanSortAsc = !pcScanSortAsc;
+  } else {
+    pcScanSortCol = col;
+    pcScanSortAsc = true;
+  }
+
+  pcScannedItems.sort((a, b) => {
+    let cmp = 0;
+    if (col === "size") {
+      cmp = (Number(a.sizeMb) || 0) - (Number(b.sizeMb) || 0);
+    } else {
+      cmp = String(a[col] || "").localeCompare(String(b[col] || ""), undefined, { numeric: true, sensitivity: "base" });
+    }
+    return pcScanSortAsc ? cmp : -cmp;
+  });
+
+  ["status", "format", "title", "author", "category", "size"].forEach(c => {
+    const ind = document.getElementById("pcSort_" + c);
+    if (ind) ind.textContent = (c === pcScanSortCol) ? (pcScanSortAsc ? "▲" : "▼") : "";
+  });
+
+  renderPcScannerTable();
+};
+
+async function copyPcScannedToFolder() {
+  const checked = pcScannedItems.filter(i => i.selected && i.fileObj);
+  if (checked.length === 0) return alert("Please check at least one scanned eBook row to copy.");
+
+  if (typeof window.showDirectoryPicker !== "function") {
+    return alert("Folder tree copying in browser requires Chrome or Edge over localhost/HTTPS. You can also use 'Copy Selected to Folder...' in the Desktop app.");
+  }
+
+  try {
+    const dirHandle = await window.showDirectoryPicker({ mode: "readwrite" });
+    const statusBanner = document.getElementById("pcScanStatusBanner");
+    let copied = 0;
+
+    for (let i = 0; i < checked.length; i++) {
+      const item = checked[i];
+      if (statusBanner) statusBanner.textContent = `Copying (${i + 1}/${checked.length}): ${item.fileObj.name}...`;
+
+      const origName = item.fileObj.name;
+      const dotIdx = origName.lastIndexOf(".");
+      const baseName = dotIdx > 0 ? origName.substring(0, dotIdx) : origName;
+      const ext = dotIdx > 0 ? origName.substring(dotIdx) : "";
+
+      let targetName = origName;
+      let counter = 2;
+      while (true) {
+        try {
+          await dirHandle.getFileHandle(targetName, { create: false });
+          targetName = `${baseName} (${counter})${ext}`;
+          counter++;
+        } catch (notFoundErr) {
+          break;
+        }
+      }
+
+      const fileHandle = await dirHandle.getFileHandle(targetName, { create: true });
+      const writable = await fileHandle.createWritable();
+      await writable.write(item.fileObj);
+      await writable.close();
+      copied++;
+    }
+
+    if (statusBanner) statusBanner.innerHTML = `✅ Copied <strong>${copied}</strong> eBook(s) to selected folder.`;
+    alert(`Copied ${copied} eBook file(s) successfully.`);
+  } catch (err) {
+    if (err && err.name !== "AbortError") {
+      alert("Copy failed: " + err.message);
+    }
+  }
+}
+
+async function enrichPcScannedBooks() {
+  const checked = pcScannedItems.filter(i => i.selected);
+  if (checked.length === 0) return alert("Please check at least one eBook row to enrich.");
+
+  const statusBanner = document.getElementById("pcScanStatusBanner");
+  let enriched = 0;
+
+  for (let i = 0; i < checked.length; i++) {
+    const item = checked[i];
+    statusBanner.textContent = `Enriching metadata & category (${i + 1}/${checked.length}): ${item.title}...`;
+    let matched = false;
+    try {
+      const q = item.isbn ? `isbn:${item.isbn}` : encodeURIComponent(item.title);
+      const res = await fetch(`https://www.googleapis.com/books/v1/volumes?q=${q}&maxResults=1`);
+      const data = await res.json();
+      if (data.totalItems > 0 && data.items && data.items[0]) {
+        const info = data.items[0].volumeInfo;
+        if (info.title) item.title = info.title;
+        if (info.authors && info.authors.length > 0) item.author = info.authors.join(", ");
+        if (info.categories && info.categories.length > 0) item.category = info.categories[0];
+        if (info.imageLinks && info.imageLinks.thumbnail) {
+          item.coverUrl = info.imageLinks.thumbnail.replace("http://", "https://");
+        }
+        matched = true;
+      }
+    } catch (e) {}
+
+    if (!matched) {
+      try {
+        const olQ = item.isbn ? `isbn=${encodeURIComponent(item.isbn)}` : `q=${encodeURIComponent(item.title)}`;
+        const olRes = await fetch(`https://openlibrary.org/search.json?${olQ}&limit=1`);
+        const olData = await olRes.json();
+        if (olData.docs && olData.docs.length > 0) {
+          const doc = olData.docs[0];
+          if (doc.title) item.title = doc.title;
+          if (doc.author_name && doc.author_name.length > 0 && (!item.author || item.author === "Unknown Author")) {
+            item.author = doc.author_name.join(", ");
+          }
+          if (doc.subject && doc.subject.length > 0 && (!item.category || item.category === "Reference")) {
+            item.category = doc.subject[0];
+          }
+          if (!item.coverUrl && doc.cover_i) {
+            item.coverUrl = `https://covers.openlibrary.org/b/id/${doc.cover_i}-M.jpg`;
+          }
+          matched = true;
+        }
+      } catch (e) {}
+    }
+
+    if (matched) enriched++;
+  }
+
+  statusBanner.innerHTML = `✨ Enriched <strong>${enriched}</strong> of <strong>${checked.length}</strong> checked books with verified Title, Author, Cover & Category.`;
+  renderPcScannerTable();
+}
+
+async function importPcScannedBooks() {
+  const checked = pcScannedItems.filter(i => i.selected);
+  if (checked.length === 0) return alert("Please check at least one eBook to import or update.");
+
+  const targetLib = document.getElementById("pcScanTargetLibrary").value || activeLibrary;
+  const btn = document.getElementById("btnImportPcScan");
+  btn.disabled = true;
+  btn.textContent = "Importing into Library...";
+
+  let imported = 0;
+  let relinked = 0;
+
+  try {
+    for (const item of checked) {
+      // Ensure category exists in book_categories
+      if (item.category && !allCategories.some(c => c.name.toLowerCase() === item.category.toLowerCase())) {
+        try {
+          await sbClient.from("book_categories").insert([{ name: item.category }]);
+        } catch (e) {}
+      }
+
+      const payload = {
+        title: item.title,
+        author: item.author || "Unknown Author",
+        genre: item.category || "Reference",
+        isbn: item.isbn || null,
+        library_name: targetLib,
+        is_ebook: true,
+        book_format: item.format,
+        ebook_format: item.format,
+        file_path: item.relPath,
+        file_hash: item.hash,
+        file_size_bytes: item.sizeBytes,
+        link_status: "Linked",
+        cover_path: item.coverUrl || null,
+        updated_at: new Date().toISOString()
+      };
+
+      if (item.existingId) {
+        await sbClient.from("books").update(payload).eq("id", item.existingId);
+        relinked++;
+      } else {
+        payload.created_at = new Date().toISOString();
+        await sbClient.from("books").insert([payload]);
+        imported++;
+      }
+      item.status = "Linked (Saved)";
+      item.selected = false;
+    }
+
+    activeLibrary = targetLib;
+    await loadCategories();
+    await loadBooks();
+    renderLibrarySelectors();
+    renderPcScannerTable();
+    alert(`Digital Library Updated!\n\n• Newly Imported eBooks: ${imported}\n• Auto-Relinked eBooks: ${relinked}\n• Library: ${targetLib}`);
+  } catch (err) {
+    alert("Error importing eBooks: " + err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "💾 Import / Update Checked eBooks into Library";
+  }
 }
 
 // ============================================================================
@@ -1059,7 +1476,11 @@ function openAddBookModal() {
   currentBookPages = [];
   renderScannedPagesGallery();
   const chkEbook = document.getElementById("bookIsEbook");
-  if (chkEbook) chkEbook.checked = (activeLibrary === "E-Books Archive");
+  if (chkEbook) chkEbook.checked = (activeLibrary === "Digital Library" || activeLibrary === "E-Books Archive");
+  const selFmt = document.getElementById("bookFormatSelect");
+  if (selFmt) selFmt.value = (activeLibrary === "Digital Library") ? "PDF" : "Physical";
+  const txtFilePath = document.getElementById("bookFilePath");
+  if (txtFilePath) txtFilePath.value = "";
   const txtReading = document.getElementById("bookReadingUrl");
   if (txtReading) txtReading.value = "";
   const btnTest = document.getElementById("btnTestReadingUrl");
@@ -1111,7 +1532,6 @@ window.openEditBookModal = function(id) {
     if (backPlaceholderBox) backPlaceholderBox.style.display = "flex";
   }
 
-  // Load multi-page scans
   currentBookPages = [];
   if (book.scanned_pages) {
     try {
@@ -1123,17 +1543,23 @@ window.openEditBookModal = function(id) {
   }
   renderScannedPagesGallery();
 
-  const isEb = !!(book.is_ebook || book.reading_url || book.library_name === "E-Books Archive");
+  const fmt = getNormalizedBookFormat(book);
+  const isEb = fmt !== "Physical";
   const chkEbook = document.getElementById("bookIsEbook");
   if (chkEbook) chkEbook.checked = isEb;
+  const selFormat = document.getElementById("bookFormatSelect");
+  if (selFormat) selFormat.value = fmt;
+  const selLinkStatus = document.getElementById("bookLinkStatus");
+  if (selLinkStatus) selLinkStatus.value = book.link_status || (book.file_path ? "Linked" : "Physical");
+  const txtFilePath = document.getElementById("bookFilePath");
+  if (txtFilePath) txtFilePath.value = book.file_path || "";
   const txtReading = document.getElementById("bookReadingUrl");
-  if (txtReading) txtReading.value = book.reading_url || "";
-  const selFormat = document.getElementById("bookEbookFormat");
-  if (selFormat && book.ebook_format) selFormat.value = book.ebook_format;
+  const webUrl = book.external_url || book.reading_url || "";
+  if (txtReading) txtReading.value = webUrl;
   const btnTest = document.getElementById("btnTestReadingUrl");
   if (btnTest) {
-    if (book.reading_url) {
-      btnTest.href = book.reading_url;
+    if (webUrl && webUrl.startsWith("http")) {
+      btnTest.href = webUrl;
       btnTest.style.display = "inline-flex";
     } else {
       btnTest.style.display = "none";
@@ -1160,6 +1586,11 @@ async function handleSaveBook(e) {
   const editId = document.getElementById("editBookId").value;
   const isEdit = !!editId;
 
+  const fmt = document.getElementById("bookFormatSelect") ? document.getElementById("bookFormatSelect").value : "Physical";
+  const fp = document.getElementById("bookFilePath") ? (document.getElementById("bookFilePath").value.trim() || null) : null;
+  const readUrl = document.getElementById("bookReadingUrl") ? (document.getElementById("bookReadingUrl").value.trim() || null) : null;
+  const linkStatus = document.getElementById("bookLinkStatus") ? document.getElementById("bookLinkStatus").value : (fp ? "Linked" : "Physical");
+
   const payload = {
     title: document.getElementById("bookTitle").value.trim(),
     author: document.getElementById("bookAuthor").value.trim(),
@@ -1176,9 +1607,13 @@ async function handleSaveBook(e) {
     back_path: document.getElementById("bookBackUrl") ? (document.getElementById("bookBackUrl").value.trim() || null) : null,
     scanned_pages: currentBookPages.length > 0 ? JSON.stringify(currentBookPages) : null,
     description: document.getElementById("bookDescription").value.trim() || null,
-    is_ebook: document.getElementById("bookIsEbook") ? document.getElementById("bookIsEbook").checked : false,
-    reading_url: document.getElementById("bookReadingUrl") ? (document.getElementById("bookReadingUrl").value.trim() || null) : null,
-    ebook_format: document.getElementById("bookEbookFormat") ? (document.getElementById("bookEbookFormat").value || "Online / Web Reader") : "Online / Web Reader",
+    is_ebook: fmt !== "Physical" || !!fp || !!readUrl || (document.getElementById("bookIsEbook") && document.getElementById("bookIsEbook").checked),
+    book_format: fmt,
+    ebook_format: fmt,
+    file_path: fp,
+    link_status: linkStatus,
+    external_url: readUrl,
+    reading_url: readUrl || fp,
     updated_at: new Date().toISOString()
   };
 
@@ -1217,12 +1652,8 @@ window.deleteBook = async function(id, title) {
     alert("Error deleting book: " + err.message);
   }
 };
-
 // ============================================================================
 // Camera Scanner & Auto-Fill
-// ============================================================================
-// ============================================================================
-// SCAN HUB CONTROLLER (4-Part Modular Architecture)
 // ============================================================================
 function openScanHub() {
   const modal = document.getElementById("scanHubModal");
@@ -1241,14 +1672,8 @@ function closeScanHub() {
 }
 function closeScannerModal() {
   closeScanHub();
-
-  const modal = document.getElementById("scanHubModal");
-  if (modal) modal.style.display = "none";
 }
 
-// ----------------------------------------------------------------------------
-// Dedicated Method 1: Barcode / ISBN Scanner (Way 1)
-// ----------------------------------------------------------------------------
 function launchBarcodeScanner() {
   closeScanHub();
   const page = document.getElementById("barcodeCameraPage");
@@ -1282,15 +1707,11 @@ function startHtml5BarcodeScanner() {
       const page = document.getElementById("barcodeCameraPage");
       if (page) page.style.display = "none";
 
-      // Show instant notification & auto lookup
       document.getElementById("scanInputISBN").value = decodedText;
       performGoogleLookup(decodedText);
     },
-    (errorMessage) => {
-      // scanning frames callback
-    }
+    () => {}
   ).then(() => {
-    // Check if torch is supported on barcode stream
     const btnTorch = document.getElementById("btnBarcodeTorch");
     try {
       const video = document.querySelector("#interactiveScanner video");
@@ -1458,13 +1879,9 @@ Return ONLY a valid JSON object in this exact structure:
         const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiApiKey}`;
         const payload = {
           contents: [{ parts: [{ text: promptText }] }],
-          generationConfig: {
-            temperature: 0.0
-          }
+          generationConfig: { temperature: 0.0 }
         };
-        if (withSearch) {
-          payload.tools = [{ googleSearch: {} }];
-        }
+        if (withSearch) payload.tools = [{ googleSearch: {} }];
 
         const res = await fetch(endpoint, {
           method: "POST",
@@ -1475,8 +1892,6 @@ Return ONLY a valid JSON object in this exact structure:
         const data = await res.json();
         if (!res.ok || data.error) {
           const errMsg = data.error?.message || `HTTP ${res.status}`;
-          console.warn(`Gemini model ${model} (search=${withSearch}) returned error:`, errMsg);
-
           if (data.error?.status === "INVALID_ARGUMENT" || (errMsg && errMsg.toLowerCase().includes("api key"))) {
             const newKey = prompt(`Gemini API Key was rejected: "${errMsg}".\nPlease enter a new valid Google Gemini API Key:`);
             if (newKey && newKey.trim()) {
@@ -1486,14 +1901,11 @@ Return ONLY a valid JSON object in this exact structure:
             }
             throw new Error(errMsg);
           }
-
-          // If search grounding fails with quota (429), retry without search grounding immediately
           if (withSearch && (res.status === 429 || errMsg.toLowerCase().includes("quota"))) {
             continue;
           }
-
           lastError = new Error(errMsg);
-          break; // Try next model
+          break;
         }
 
         const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text;
@@ -1509,7 +1921,7 @@ Return ONLY a valid JSON object in this exact structure:
         }
 
         bookData = JSON.parse(jsonMatch[0]);
-        break; // Success!
+        break;
       } catch (err) {
         lastError = err;
         break;
@@ -1524,7 +1936,6 @@ Return ONLY a valid JSON object in this exact structure:
     return;
   }
 
-  // Check if book was confirmed 100%
   const isFound = bookData && bookData.found === true && bookData.title && bookData.title.trim() !== "";
 
   if (!isFound) {
@@ -1609,7 +2020,6 @@ Return ONLY a valid JSON object in this exact structure:
   ];
 
   let bookData = null;
-  let lastError = null;
 
   for (const model of candidateModels) {
     try {
@@ -1624,26 +2034,16 @@ Return ONLY a valid JSON object in this exact structure:
             {
               parts: [
                 { text: coverPrompt },
-                {
-                  inline_data: {
-                    mime_type: "image/jpeg",
-                    data: base64Image
-                  }
-                }
+                { inline_data: { mime_type: "image/jpeg", data: base64Image } }
               ]
             }
           ],
-          generationConfig: {
-            temperature: 0.0
-          }
+          generationConfig: { temperature: 0.0 }
         })
       });
 
       const data = await res.json();
-      if (!res.ok || data.error) {
-        lastError = new Error(data.error?.message || `HTTP ${res.status}`);
-        continue;
-      }
+      if (!res.ok || data.error) continue;
 
       const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text;
       if (!rawText) continue;
@@ -1653,9 +2053,7 @@ Return ONLY a valid JSON object in this exact structure:
 
       bookData = JSON.parse(jsonMatch[0]);
       break;
-    } catch (err) {
-      lastError = err;
-    }
+    } catch (err) {}
   }
 
   const isFound = bookData && bookData.found === true && bookData.title && bookData.title.trim() !== "";
@@ -1692,24 +2090,6 @@ Return ONLY a valid JSON object in this exact structure:
     document.getElementById("bookSubjects").value = Array.isArray(categoryStr) ? categoryStr.join(", ") : categoryStr;
     document.getElementById("bookDescription").value = summaryStr;
   }, 700);
-}
-
-function captureCameraFrameAndScan() {
-  const videoEl = document.querySelector("#interactiveScanner video");
-  if (videoEl && videoEl.videoWidth > 0) {
-    const canvas = document.createElement("canvas");
-    canvas.width = videoEl.videoWidth;
-    canvas.height = videoEl.videoHeight;
-    const ctx = canvas.getContext("2d");
-    ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL("image/jpeg", 0.88);
-    const base64Data = dataUrl.split(",")[1];
-    performCoverAiScan(base64Data);
-  } else {
-    // If live camera is not running or denied, prompt user to select/take cover image file
-    const fileInput = document.getElementById("coverFileInput");
-    if (fileInput) fileInput.click();
-  }
 }
 
 // ============================================================================
@@ -1769,7 +2149,6 @@ window.deleteLibrary = async function(name) {
   }
 };
 
-// Helpers
 function escapeHtml(str) {
   if (!str) return "";
   return String(str)
@@ -1784,7 +2163,6 @@ function escapeQuote(str) {
   if (!str) return "";
   return String(str).replace(/'/g, "\\'");
 }
-
 
 // ============================================================================
 // Multi-Page Gallery & Lightbox Controller
@@ -1852,7 +2230,6 @@ window.setPageAsBack = function(index) {
   alert("Page set as Back Cover!");
 };
 
-// Lightbox Viewer
 function openLightbox(imgSrc, title) {
   const modal = document.getElementById("pageLightboxModal");
   const img = document.getElementById("lightboxImg");
@@ -1896,7 +2273,6 @@ async function launchDedicatedAiCamera(mode = "front") {
     if (btnDone) btnDone.style.display = "none";
     if (btnUpload) btnUpload.style.display = "flex";
   } else {
-    // page mode
     if (titleEl) titleEl.textContent = "📑 Multi-Page Scanner (مسح صفحات وفهرس الكتاب)";
     if (reticleLabel) reticleLabel.textContent = "📑 وجه الكاميرا نحو الصفحة / Align Page within Frame";
     if (btnViewGallery) btnViewGallery.style.display = "flex";
@@ -1912,7 +2288,6 @@ async function launchDedicatedAiCamera(mode = "front") {
   await startFullscreenCameraStream();
 }
 
-// Backward compatible alias
 function openFullscreenCamera(mode = "front") {
   return launchDedicatedAiCamera(mode);
 }
@@ -1952,7 +2327,6 @@ async function startFullscreenCameraStream() {
     video.srcObject = fsCameraStream;
     await video.play();
 
-    // Check torch capability
     const track = fsCameraStream.getVideoTracks()[0];
     const btnTorch = document.getElementById("btnToggleTorch");
     if (btnTorch && track) {
@@ -1981,23 +2355,6 @@ function closeFullscreenCamera(returnToHub = true) {
   }
 }
 
-function updateCameraModeUI() {
-  const reticleLabel = document.getElementById("cameraReticleLabel");
-  document.querySelectorAll(".cam-mode-btn").forEach(btn => {
-    btn.classList.toggle("active", btn.getAttribute("data-mode") === fsActiveMode);
-  });
-
-  if (reticleLabel) {
-    if (fsActiveMode === "front") {
-      reticleLabel.textContent = "📖 وجه الكاميرا نحو الغلاف الأمامي / Align Front Cover";
-    } else if (fsActiveMode === "back") {
-      reticleLabel.textContent = "📄 وجه الكاميرا نحو الغلاف الخلفي والباركود / Align Back Cover";
-    } else {
-      reticleLabel.textContent = "📑 وجه الكاميرا نحو الصفحة / Align Page within Frame";
-    }
-  }
-}
-
 async function toggleTorch() {
   if (!fsCameraStream) return;
   const track = fsCameraStream.getVideoTracks()[0];
@@ -2008,9 +2365,7 @@ async function toggleTorch() {
     await track.applyConstraints({ advanced: [{ torch: fsIsTorchOn }] });
     const btnTorch = document.getElementById("btnToggleTorch");
     if (btnTorch) btnTorch.style.color = fsIsTorchOn ? "#facc15" : "#ffffff";
-  } catch (e) {
-    console.warn("Torch failed:", e);
-  }
+  } catch (e) {}
 }
 
 async function flipCamera() {
@@ -2041,7 +2396,6 @@ async function handleShutterCapture() {
       statusText.textContent = "جاري تحليل الغلاف الأمامي بالذكاء الاصطناعي...";
       overlay.style.display = "flex";
     }
-    // Set front cover preview immediately
     document.getElementById("bookCoverUrl").value = dataUrl;
     const coverImg = document.getElementById("coverPreviewImg");
     const placeholder = document.getElementById("coverPlaceholderBox");
@@ -2051,14 +2405,6 @@ async function handleShutterCapture() {
     closeFullscreenCamera();
     closeScannerModal();
     openAddBookModal();
-    // Switch to tabMedia
-    document.querySelectorAll(".form-tabs .tab-btn").forEach(b => b.classList.remove("active"));
-    document.querySelectorAll(".tab-panel").forEach(p => p.classList.remove("active"));
-    const tabMediaBtn = document.querySelector(".form-tabs .tab-btn[data-tab='tabMedia']");
-    if (tabMediaBtn) tabMediaBtn.classList.add("active");
-    const tabMediaPanel = document.getElementById("tabMedia");
-    if (tabMediaPanel) tabMediaPanel.classList.add("active");
-
     await performCoverAiScan(base64Data);
 
   } else if (fsActiveMode === "back") {
@@ -2075,25 +2421,15 @@ async function handleShutterCapture() {
     closeFullscreenCamera();
     closeScannerModal();
     openAddBookModal();
-    document.querySelectorAll(".form-tabs .tab-btn").forEach(b => b.classList.remove("active"));
-    document.querySelectorAll(".tab-panel").forEach(p => p.classList.remove("active"));
-    const tabMediaBtn = document.querySelector(".form-tabs .tab-btn[data-tab='tabMedia']");
-    if (tabMediaBtn) tabMediaBtn.classList.add("active");
-    const tabMediaPanel = document.getElementById("tabMedia");
-    if (tabMediaPanel) tabMediaPanel.classList.add("active");
-
     await performBackCoverAiScan(base64Data);
 
   } else {
-    // Page Scan Mode: Append to multi-page gallery & stay in camera for quick next page!
     currentBookPages.push({
       id: Date.now(),
       title: "Page " + (currentBookPages.length + 1),
       url: dataUrl
     });
     renderScannedPagesGallery();
-
-    // Haptic / Visual Flash feedback
     if (navigator.vibrate) navigator.vibrate(50);
     const badge = document.getElementById("scannedPagesBadge");
     if (badge) {
@@ -2104,9 +2440,6 @@ async function handleShutterCapture() {
   }
 }
 
-// ============================================================================
-// AI Back-Cover Extraction Engine
-// ============================================================================
 async function performBackCoverAiScan(base64Image) {
   const feedback = document.getElementById("lookupFeedback");
   const warningBanner = document.getElementById("aiWarningBanner");
@@ -2120,24 +2453,15 @@ async function performBackCoverAiScan(base64Image) {
     await sbClient.from("app_settings").upsert({ key_name: "GeminiApiKey", setting_value: geminiApiKey });
   }
 
-  if (feedback) {
-    feedback.textContent = "Analyzing back cover & extracting synopsis/blurb with Gemini AI...";
-    feedback.style.color = "var(--accent-purple)";
-  }
-
   const backCoverPrompt = `You are an expert Arabic and international bibliographic cataloging assistant.
 Examine this book BACK COVER (الغلاف الخلفي) photo very carefully.
 
 CRITICAL RULES:
-1. Extract the ISBN or Market Barcode number: look at the barcode area and text above/below the barcode (e.g., 978..., 977..., or Egyptian 622...). Extract numbers only.
-2. Extract the complete Book Summary / Synopsis / Blurb (نبذة عن الكتاب / ملخص الغلاف الخلفي) in its original Arabic text.
-3. Extract the book Title if printed on the back cover or in synopsis headers.
-4. Extract the Author name and any biographical note about the author on the back cover.
-5. Extract the Publisher (دار النشر) and publication year or price (السعر / سنة النشر) if visible.
-6. Extract Category / Genre.
-7. If this image is not a book back cover or text cannot be reliably read, set "found": false and leave fields null.
+1. Extract the ISBN or Market Barcode number.
+2. Extract the complete Book Summary / Synopsis / Blurb in its original Arabic text.
+3. Extract the book Title, Author, Publisher, publication year, and Category if visible.
 
-Return ONLY a valid JSON object in this exact structure:
+Return ONLY a valid JSON object:
 {
   "found": boolean,
   "isbn": string or null,
@@ -2158,78 +2482,31 @@ Return ONLY a valid JSON object in this exact structure:
   ];
 
   let bookData = null;
-  let lastError = null;
 
   for (const model of candidateModels) {
     try {
-      if (feedback) feedback.textContent = `Analyzing back cover with Gemini AI (${model})...`;
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiApiKey}`;
-
       const res = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          contents: [
-            {
-              parts: [
-                { text: backCoverPrompt },
-                {
-                  inline_data: {
-                    mime_type: "image/jpeg",
-                    data: base64Image
-                  }
-                }
-              ]
-            }
-          ],
-          generationConfig: {
-            temperature: 0.0
-          }
+          contents: [{ parts: [{ text: backCoverPrompt }, { inline_data: { mime_type: "image/jpeg", data: base64Image } }] }],
+          generationConfig: { temperature: 0.0 }
         })
       });
-
       const data = await res.json();
-      if (!res.ok || data.error) {
-        lastError = new Error(data.error?.message || `HTTP ${res.status}`);
-        continue;
-      }
-
+      if (!res.ok || data.error) continue;
       const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text;
       if (!rawText) continue;
-
       const jsonMatch = rawText.match(/\{[\s\S]*\}/);
       if (!jsonMatch) continue;
-
       bookData = JSON.parse(jsonMatch[0]);
       break;
-    } catch (err) {
-      lastError = err;
-    }
+    } catch (err) {}
   }
 
-  const isFound = bookData && bookData.found === true;
+  if (!bookData || bookData.found !== true) return;
 
-  if (!isFound) {
-    if (warningBanner) {
-      warningBanner.style.display = "flex";
-      if (warningText) {
-        warningText.textContent = "لم نتمكن من قراءة بيانات الغلاف الخلفي بوضوح، يرجى التقاط صورة أوضح أو كتابة النبذة يدوياً";
-      }
-    }
-    if (feedback) {
-      feedback.textContent = "Back cover recognized, but no clear text was extracted.";
-      feedback.style.color = "var(--warning)";
-    }
-    return;
-  }
-
-  if (warningBanner) warningBanner.style.display = "none";
-  if (feedback) {
-    feedback.textContent = `Back cover blurb & data extracted successfully!`;
-    feedback.style.color = "var(--accent-green)";
-  }
-
-  // Pre-fill form fields
   if (bookData.summary && bookData.summary.trim()) {
     const descEl = document.getElementById("bookDescription");
     if (descEl) descEl.value = bookData.summary.trim();

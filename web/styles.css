@@ -2590,3 +2590,166 @@ body {
     gap: 14px;
   }
 }
+
+/* Format Filter Bar & Digital eBook Badges */
+.format-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 0 4px;
+  align-items: center;
+}
+
+.format-pill {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+  border-radius: 999px;
+  padding: 5px 12px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+}
+
+.format-pill:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.format-pill.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #fff;
+}
+
+.format-badge {
+  display: inline-block;
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 6px;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  vertical-align: middle;
+}
+
+.badge-pdf { background: #fee2e2; color: #b91c1c; border: 1px solid #fecaca; }
+.badge-epub { background: #dcfce7; color: #166534; border: 1px solid #bbf7d0; }
+.badge-mobi { background: #dbeafe; color: #1e40af; border: 1px solid #bfdbfe; }
+.badge-azw3 { background: #ede9fe; color: #5b21b6; border: 1px solid #ddd6fe; }
+.badge-djvu { background: #ffedd5; color: #9a3412; border: 1px solid #fed7aa; }
+.badge-physical { background: #f1f5f9; color: #475569; border: 1px solid #e2e8f0; }
+
+.file-path-pill,
+.file-path-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  background: rgba(148, 163, 184, 0.12);
+  padding: 3px 8px;
+  border-radius: 6px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.btn-local-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(14, 116, 144, 0.35);
+  background: rgba(14, 116, 144, 0.08);
+  color: #0e7490;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.btn-local-link:hover {
+  background: rgba(14, 116, 144, 0.18);
+}
+
+/* PC eBook Scanner Modal */
+.pc-scanner-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.pc-scanner-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+
+.pc-scan-status {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 10px 14px;
+  font-size: 0.85rem;
+  color: #334155;
+  margin-bottom: 10px;
+}
+
+.pc-scan-table-wrap {
+  max-height: 360px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.pc-scan-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.82rem;
+}
+
+.pc-scan-table th,
+.pc-scan-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: middle;
+}
+
+.pc-scan-table th {
+  position: sticky;
+  top: 0;
+  background: var(--surface);
+  z-index: 2;
+  font-weight: 700;
+}
+
+.badge-status-new { background: #dcfce7; color: #166534; padding: 2px 8px; border-radius: 999px; font-weight: 700; font-size: 0.74rem; }
+.badge-status-moved { background: #fef3c7; color: #92400e; padding: 2px 8px; border-radius: 999px; font-weight: 700; font-size: 0.74rem; }
+.badge-status-linked { background: #e0f2fe; color: #075985; padding: 2px 8px; border-radius: 999px; font-weight: 700; font-size: 0.74rem; }
+
+.form-control-sm {
+  padding: 4px 8px;
+  font-size: 0.8rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+@media (max-width: 768px) {
+  .format-filter-bar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    padding-bottom: 6px;
+  }
+}

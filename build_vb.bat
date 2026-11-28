@@ -9,7 +9,7 @@ echo.
     /platform:x86 ^
     /win32icon:bookic2.ico ^
     /out:LibraryAppVB.exe ^
-    /reference:System.dll,System.Data.dll,System.Drawing.dll,System.Windows.Forms.dll,System.Xml.dll,System.Core.dll,Microsoft.VisualBasic.dll ^
+    /reference:System.dll,System.Data.dll,System.Drawing.dll,System.Windows.Forms.dll,System.Xml.dll,System.Core.dll,System.IO.Compression.dll,System.IO.Compression.FileSystem.dll,Microsoft.VisualBasic.dll ^
     Program.vb
 
 echo.

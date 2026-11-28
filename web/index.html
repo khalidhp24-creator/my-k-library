@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-  <title>My K Library - Cloud</title>
+  <title>My K Library - Cloud & PC Digital Library</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📚</text></svg>">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -22,7 +22,7 @@
     <div class="auth-header">
       <div class="auth-logo">📚</div>
       <h1 class="auth-title">My K Library</h1>
-      <p class="auth-subtitle">Cloud Web Portal & Management System</p>
+      <p class="auth-subtitle">Cloud Web Portal & Local PC Digital Library</p>
     </div>
 
     <!-- Login Form -->
@@ -95,7 +95,7 @@
         <span class="brand-icon">📚</span>
         <div>
           <h1 class="brand-title">K-LIBRARY</h1>
-          <span class="brand-badge">Cloud v2.1</span>
+          <span class="brand-badge">Cloud v2.2</span>
         </div>
       </div>
     </div>
@@ -108,14 +108,17 @@
     </div>
 
     <nav class="sidebar-nav">
-      <a href="#" class="nav-item active" data-tab="catalog">
+      <a href="#" class="nav-item active" data-tab="catalog" id="btnSidebarAllBooks">
         <span class="nav-icon">📖</span> All Books
       </a>
       <a href="#" class="nav-item" id="btnSidebarEbooks">
-        <span class="nav-icon">📱</span> E-Books Bookshelf
+        <span class="nav-icon">📱</span> Digital E-Books Shelf
+      </a>
+      <a href="#" class="nav-item" id="btnSidebarPcScanner">
+        <span class="nav-icon">💻</span> Scan PC eBooks Folder
       </a>
       <a href="#" class="nav-item" id="btnSidebarScan">
-        <span class="nav-icon">📷</span> Scan Barcode
+        <span class="nav-icon">📷</span> Scan Barcode / Cover
       </a>
       <a href="#" class="nav-item" id="btnSidebarAdd">
         <span class="nav-icon">➕</span> Add New Book
@@ -165,12 +168,15 @@
       <div class="topbar-center">
         <div class="search-box">
           <span class="search-icon">🔍</span>
-          <input type="text" id="searchInput" placeholder="Search by Title, Author, ISBN or Barcode (e.g. 622...)..." autocomplete="off">
+          <input type="text" id="searchInput" placeholder="Search by Title, Author, Format (PDF/EPUB), Path or ISBN..." autocomplete="off">
           <button id="clearSearchBtn" class="clear-search-btn" style="display:none;">✕</button>
         </div>
       </div>
 
       <div class="topbar-right">
+        <button class="btn btn-purple" id="btnTopPcScanner" title="Scan Local PC Folders for PDF, EPUB, MOBI, AZW3, DJVU">
+          <span>💻</span> <span class="btn-text">Scan PC eBooks</span>
+        </button>
         <button class="btn btn-secondary" id="btnTouchToggle" title="Toggle Touch Screen UI Mode">
           <span>🖐️</span> <span class="btn-text" id="touchToggleText">Touch UI</span>
         </button>
@@ -208,10 +214,10 @@
           <span class="stat-value" id="statTotalBooks">0</span>
         </div>
       </div>
-      <div class="stat-card" id="statEbooksCard" style="cursor: pointer;" title="Click to view E-Books Bookshelf">
+      <div class="stat-card" id="statEbooksCard" style="cursor: pointer;" title="Click to filter Digital E-Books">
         <div class="stat-icon-wrap" style="background: rgba(16, 185, 129, 0.15); color: #10b981;">📱</div>
         <div class="stat-info">
-          <span class="stat-label">E-BOOKS SHELF</span>
+          <span class="stat-label">DIGITAL E-BOOKS</span>
           <span class="stat-value" id="statEbooksCount" style="color: #10b981;">0</span>
         </div>
       </div>
@@ -231,6 +237,19 @@
       </div>
     </section>
 
+    <!-- Format Quick Filter Bar -->
+    <div class="format-filter-bar" id="formatFilterBar">
+      <span class="format-bar-label">FORMAT FILTER:</span>
+      <button type="button" class="format-pill active" data-format="">All Formats</button>
+      <button type="button" class="format-pill" data-format="EBOOKS">📱 All Digital eBooks</button>
+      <button type="button" class="format-pill format-pdf" data-format="PDF">📕 PDF</button>
+      <button type="button" class="format-pill format-epub" data-format="EPUB">📗 EPUB</button>
+      <button type="button" class="format-pill format-mobi" data-format="MOBI">📘 MOBI</button>
+      <button type="button" class="format-pill format-azw3" data-format="AZW3">📙 AZW3</button>
+      <button type="button" class="format-pill format-djvu" data-format="DJVU">📓 DJVU</button>
+      <button type="button" class="format-pill" data-format="Physical">🏛️ Physical</button>
+    </div>
+
     <!-- Main View: Book Feed / Grid -->
     <div class="catalog-container">
       <!-- Loading & Empty States -->
@@ -242,8 +261,11 @@
       <div id="emptyState" class="empty-state" style="display:none;">
         <span class="empty-icon">📖</span>
         <h3>No books found</h3>
-        <p>No records matched your search or category filter in this library.</p>
-        <button class="btn btn-primary" id="btnEmptyAdd">Add First Book</button>
+        <p>No records matched your search, format, or category filter in this library.</p>
+        <div style="display:flex; gap:10px; justify-content:center; margin-top:12px;">
+          <button class="btn btn-primary" id="btnEmptyAdd">➕ Add First Book</button>
+          <button class="btn btn-purple" id="btnEmptyScanPc">💻 Scan PC Folders for eBooks</button>
+        </div>
       </div>
 
       <!-- Desktop Data Grid (Shown on >= 768px in Mouse Mode) -->
@@ -253,11 +275,12 @@
             <tr>
               <th style="width: 50px;">Cover</th>
               <th>Title</th>
+              <th>Format</th>
               <th>Author</th>
               <th>Category</th>
-              <th>Year</th>
+              <th>File / Link</th>
               <th>ISBN</th>
-              <th style="width: 140px; text-align: right;">Actions</th>
+              <th style="width: 190px; text-align: right;">Actions</th>
             </tr>
           </thead>
           <tbody id="bookTableBody"></tbody>
@@ -306,9 +329,9 @@
 
         <div class="form-tabs">
           <button type="button" class="tab-btn active" data-tab="tabBasic">Basic Info</button>
+          <button type="button" class="tab-btn" data-tab="tabEbook">📱 Digital File & Links</button>
           <button type="button" class="tab-btn" data-tab="tabDetails">Publishing & Tech</button>
           <button type="button" class="tab-btn" data-tab="tabMedia">📸 Covers & Scanned Pages</button>
-          <button type="button" class="tab-btn" data-tab="tabEbook">📱 E-Book & Reader</button>
         </div>
 
         <!-- Tab 1: Basic Info -->
@@ -341,7 +364,62 @@
           </div>
         </div>
 
-        <!-- Tab 2: Publishing & Tech -->
+        <!-- Tab 2: Digital File & Online Links -->
+        <div class="tab-panel" id="tabEbook">
+          <div class="form-group" style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:12px 16px; margin-bottom:16px;">
+            <label class="remember-label" style="font-size:0.95rem; font-weight:700; color:#1e293b; cursor:pointer;">
+              <input type="checkbox" id="bookIsEbook">
+              <span>📱 Classify as Digital E-Book (Local PC File or Online Reader)</span>
+            </label>
+            <p style="font-size:0.8rem; color:#64748b; margin-top:4px; margin-left:24px;">
+              Link a local PC file path (<code>.pdf</code>, <code>.epub</code>, <code>.mobi</code>, <code>.azw3</code>, <code>.djvu</code>) and/or an online cloud reading URL.
+            </p>
+          </div>
+
+          <div class="form-row">
+            <div class="form-group col-6">
+              <label for="bookFormatSelect">Book Format</label>
+              <select id="bookFormatSelect" class="form-control">
+                <option value="Physical">Physical Book</option>
+                <option value="PDF">PDF (.pdf)</option>
+                <option value="EPUB">EPUB (.epub)</option>
+                <option value="MOBI">MOBI (.mobi)</option>
+                <option value="AZW3">AZW3 (.azw3)</option>
+                <option value="DJVU">DJVU (.djvu)</option>
+              </select>
+            </div>
+            <div class="form-group col-6">
+              <label for="bookLinkStatus">Link Status</label>
+              <select id="bookLinkStatus" class="form-control">
+                <option value="Linked">🟢 Linked</option>
+                <option value="CloudOnly">☁️ Cloud / Web URL</option>
+                <option value="Broken Link">🔴 Broken Link</option>
+                <option value="Physical">🏛️ Physical</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label for="bookFilePath">Local PC File Path 💻</label>
+            <div class="input-action-group">
+              <input type="text" id="bookFilePath" class="form-control" placeholder="e.g. D:\Books\Computer Science\Clean_Code.pdf">
+              <button type="button" class="btn btn-secondary" id="btnCopyLocalPath" title="Copy Local File Path">📋 Copy Path</button>
+            </div>
+            <small style="color:var(--text-muted); font-size:0.78rem; display:block; margin-top:5px;">
+              Synced with the Desktop App (<code>LibraryAppVB</code>) for one-click "Open Book" and "Open File Location".
+            </small>
+          </div>
+
+          <div class="form-group">
+            <label for="bookReadingUrl">Cloud / Online Reading Link (URL) 🌐</label>
+            <div class="input-action-group">
+              <input type="url" id="bookReadingUrl" class="form-control" placeholder="https://www.gutenberg.org/ebooks/132 or Cloud PDF URL">
+              <a href="#" id="btnTestReadingUrl" target="_blank" class="btn btn-secondary" style="display:none; text-decoration:none;">↗ Open Link</a>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 3: Publishing & Tech -->
         <div class="tab-panel" id="tabDetails">
           <div class="form-row">
             <div class="form-group col-6">
@@ -375,7 +453,7 @@
           </div>
         </div>
 
-        <!-- Tab 3: Covers & Scanned Pages -->
+        <!-- Tab 4: Covers & Scanned Pages -->
         <div class="tab-panel" id="tabMedia">
           <div class="covers-grid-section">
             <!-- Front Cover Card -->
@@ -458,51 +536,6 @@
           </div>
         </div>
 
-        <!-- Tab 4: E-Book & Online Reader -->
-        <div class="tab-panel" id="tabEbook">
-          <div class="form-group" style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:12px 16px; margin-bottom:16px;">
-            <label class="remember-label" style="font-size:0.95rem; font-weight:700; color:#1e293b; cursor:pointer;">
-              <input type="checkbox" id="bookIsEbook">
-              <span>📱 Classify as Digital E-Book / Free Online Resource</span>
-            </label>
-            <p style="font-size:0.8rem; color:#64748b; margin-top:4px; margin-left:24px;">
-              Files are not hosted on your server. Instead, readers can read the book freely via an external online reader or public repository.
-            </p>
-          </div>
-
-          <div class="form-group">
-            <label for="bookReadingUrl">Free Online Reading Link (URL) 🌐</label>
-            <div class="input-action-group">
-              <input type="url" id="bookReadingUrl" class="form-control" placeholder="https://www.gutenberg.org/ebooks/132 or PDF/Archive.org URL">
-              <a href="#" id="btnTestReadingUrl" target="_blank" class="btn btn-secondary" style="display:none; text-decoration:none;">↗ Open Link</a>
-            </div>
-            <small style="color:var(--text-muted); font-size:0.78rem; display:block; margin-top:5px;">
-              Works with Project Gutenberg, Open Library, Internet Archive, arXiv, MIT Press, or direct PDFs.
-            </small>
-          </div>
-
-          <div class="form-row">
-            <div class="form-group col-6">
-              <label for="bookEbookFormat">Format / Reader Type</label>
-              <select id="bookEbookFormat" class="form-control">
-                <option value="EPUB / Web">EPUB / Web Reader</option>
-                <option value="PDF / Online">PDF / Online Document</option>
-                <option value="Interactive HTML">Interactive HTML</option>
-                <option value="Archive.org Reader">Archive.org Reader</option>
-                <option value="Audiobook / Web">Audiobook / Web Stream</option>
-              </select>
-            </div>
-            <div class="form-group col-6">
-              <label for="bookAccessRights">Access / License</label>
-              <select id="bookAccessRights" class="form-control">
-                <option value="Public Domain">Public Domain (Free)</option>
-                <option value="Creative Commons">Creative Commons (Open Access)</option>
-                <option value="Free Web Access">Free Web Access</option>
-              </select>
-            </div>
-          </div>
-        </div>
-
         <div class="modal-footer">
           <button type="button" class="btn btn-secondary" id="modalCancelBtn">Cancel</button>
           <button type="submit" class="btn btn-primary" id="modalSaveBtn">💾 Save to Cloud</button>
@@ -513,8 +546,93 @@
 </div>
 
 <!-- =========================================================================
+     MODAL 4: PC E-BOOK FOLDER SCANNER & DIGITAL LIBRARY UPDATER
+     Uses HTML5 Directory Picker / File System Access API to scan local folders
+     for .pdf, .epub, .mobi, .azw3, .djvu, categorize, and batch-sync to Supabase
+     ========================================================================= -->
+<div class="modal-overlay" id="pcScannerModal" style="display:none;">
+  <div class="modal-card" style="max-width: 980px; width: 95%;">
+    <div class="modal-header" style="background:#0f172a; color:#fff;">
+      <div>
+        <h3 style="color:#fff; margin:0;">💻 PC eBook Scanner & Local Library Linker</h3>
+        <small style="color:#94a3b8;">Discover .pdf, .epub, .mobi, .azw3, and .djvu books on your PC, auto-categorize, and update your library</small>
+      </div>
+      <button class="modal-close-btn" id="pcScannerCloseBtn" style="color:#fff;">&times;</button>
+    </div>
+
+    <div class="modal-body" style="display:flex; flex-direction:column; gap:14px;">
+      <!-- Scanner Filter Controls -->
+      <div class="pc-scanner-controls">
+        <div class="pc-scanner-row">
+          <div style="flex:1; min-width:200px;">
+            <label class="sidebar-label" style="color:#475569;">TARGET LIBRARY</label>
+            <select id="pcScanTargetLibrary" class="form-control"></select>
+          </div>
+          <div style="width:150px;">
+            <label class="sidebar-label" style="color:#475569;">MIN SIZE (KB)</label>
+            <input type="number" id="pcScanMinSizeKb" class="form-control" value="150" min="0" step="50">
+          </div>
+          <div style="flex:1.5; min-width:220px;">
+            <label class="sidebar-label" style="color:#475569;">EXCLUDE KEYWORDS (RECEIPTS/INVOICES)</label>
+            <input type="text" id="pcScanExcludeWords" class="form-control" value="invoice, receipt, statement, syllabus, setup">
+          </div>
+        </div>
+
+        <div class="pc-scanner-row" style="justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+          <div style="display:flex; gap:12px; align-items:center; flex-wrap:wrap; font-size:0.85rem; font-weight:600;">
+            <span>Formats:</span>
+            <label><input type="checkbox" class="pc-fmt-chk" value="PDF" checked> PDF</label>
+            <label><input type="checkbox" class="pc-fmt-chk" value="EPUB" checked> EPUB</label>
+            <label><input type="checkbox" class="pc-fmt-chk" value="MOBI" checked> MOBI</label>
+            <label><input type="checkbox" class="pc-fmt-chk" value="AZW3" checked> AZW3</label>
+            <label><input type="checkbox" class="pc-fmt-chk" value="DJVU" checked> DJVU</label>
+          </div>
+
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button type="button" class="btn btn-primary" id="btnPickPcFolder">📂 Select PC Folder to Scan</button>
+            <input type="file" id="pcFolderInput" webkitdirectory directory multiple style="display:none;">
+            <button type="button" class="btn btn-purple" id="btnEnrichPcScan">✨ Enrich & Auto-Categorize (Google Books)</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="pcScanStatusBanner" class="pc-scan-status">
+        Click <strong>"📂 Select PC Folder to Scan"</strong> to recursively scan any folder on your computer for digital books.
+      </div>
+
+      <!-- Interactive Preview Table -->
+      <div class="pc-scan-table-wrap">
+        <table class="book-table" id="pcScanPreviewTable">
+          <thead>
+            <tr>
+              <th style="width:40px;"><input type="checkbox" id="chkPcScanAll" checked></th>
+              <th style="width:110px; cursor:pointer; user-select:none;" onclick="sortPcScannerBy('status')">Status <span id="pcSort_status"></span></th>
+              <th style="width:70px; cursor:pointer; user-select:none;" onclick="sortPcScannerBy('format')">Format <span id="pcSort_format"></span></th>
+              <th style="cursor:pointer; user-select:none;" onclick="sortPcScannerBy('title')">Title (Editable) <span id="pcSort_title"></span></th>
+              <th style="cursor:pointer; user-select:none;" onclick="sortPcScannerBy('author')">Author (Editable) <span id="pcSort_author"></span></th>
+              <th style="width:150px; cursor:pointer; user-select:none;" onclick="sortPcScannerBy('category')">Category <span id="pcSort_category"></span></th>
+              <th style="width:90px; cursor:pointer; user-select:none;" onclick="sortPcScannerBy('size')">Size <span id="pcSort_size"></span></th>
+              <th>Relative Path</th>
+              <th style="width:90px;">Preview</th>
+            </tr>
+          </thead>
+          <tbody id="pcScanPreviewBody">
+            <tr><td colspan="9" style="text-align:center; color:#94a3b8; padding:28px;">No folder scanned yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" id="pcScannerCancelBtn">Close</button>
+        <button type="button" class="btn btn-primary" id="btnCopyPcScanToFolder">📁 Copy Checked to Folder...</button>
+        <button type="button" class="btn btn-success" id="btnImportPcScan">💾 Import / Update Checked eBooks into Library</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- =========================================================================
      MODAL 2: THE SCAN HUB (4-Way Modular Scanner Gateway)
-     Separates the scan algorithm into 4 dedicated, distraction-free experiences
      ========================================================================= -->
 <div class="modal-overlay scan-hub-overlay" id="scanHubModal" style="display:none;">
   <div class="modal-card scan-hub-card">
@@ -530,9 +648,7 @@
     </div>
 
     <div class="scan-hub-body">
-      <!-- 4-Part Dedicated Scanner Cards -->
       <div class="scan-methods-grid">
-        
         <!-- Method 1: Barcode / ISBN Scan -->
         <div class="scan-method-card" id="cardLaunchBarcode" data-mode="barcode">
           <div class="method-card-badge">Way 1</div>
@@ -608,7 +724,6 @@
             <button type="button" class="btn btn-success btn-sm btn-block">Start Multi-Page Scan 📑</button>
           </div>
         </div>
-
       </div>
 
       <!-- Manual Barcode Input Section -->
@@ -631,9 +746,7 @@
   </div>
 </div>
 
-<!-- =========================================================================
-     MODAL: Dedicated Barcode Camera Page (Way 1)
-     ========================================================================= -->
+<!-- MODAL: Dedicated Barcode Camera Page (Way 1) -->
 <div id="barcodeCameraPage" class="fullscreen-camera-overlay" style="display:none;">
   <div class="camera-header-bar">
     <button type="button" class="btn-cam-icon" id="btnCloseBarcodeCam" title="Back to Scan Hub">←</button>
@@ -658,15 +771,11 @@
   </div>
 </div>
 
-<!-- =========================================================================
-     MODAL: Dedicated AI Camera Viewfinder (Ways 2, 3, 4)
-     Front Cover, Back Cover & Blurb, and Multi-Page Document Scanner
-     ========================================================================= -->
+<!-- MODAL: Dedicated AI Camera Viewfinder (Ways 2, 3, 4) -->
 <div id="fullscreenCameraModal" class="fullscreen-camera-overlay" style="display:none;">
   <video id="fullscreenVideo" autoplay playsinline muted></video>
   <canvas id="fullscreenCanvas" style="display:none;"></canvas>
 
-  <!-- Framing guide & reticle -->
   <div class="camera-reticle-wrap">
     <div class="camera-reticle-box" id="cameraReticleBox">
       <div class="reticle-corner top-left"></div>
@@ -677,7 +786,6 @@
     </div>
   </div>
 
-  <!-- Top Glassmorphic Navigation -->
   <div class="camera-header-bar">
     <button type="button" class="btn-cam-icon" id="btnCloseFullscreenCam" title="Back to Scan Hub">←</button>
     <div class="camera-mode-title" id="cameraModeTitle">AI Book Scanner</div>
@@ -687,13 +795,11 @@
     </div>
   </div>
 
-  <!-- Realtime Status Overlay -->
   <div class="camera-status-overlay" id="cameraProcessingOverlay" style="display:none;">
     <div class="camera-spinner"></div>
     <div class="camera-status-text" id="cameraProcessingText">جاري المعالجة بالذكاء الاصطناعي...</div>
   </div>
 
-  <!-- Bottom Control Bar -->
   <div class="camera-bottom-bar" id="cameraBottomBar">
     <button type="button" class="camera-gallery-pill" id="btnViewScannedGallery" title="View Scanned Pages" style="display:none;">
       <span class="gallery-icon">📑</span>
@@ -715,9 +821,7 @@
   </div>
 </div>
 
-<!-- =========================================================================
-     MODAL: Lightbox for High-Resolution Page Inspection
-     ========================================================================= -->
+<!-- MODAL: Lightbox for High-Resolution Page Inspection -->
 <div id="pageLightboxModal" class="lightbox-overlay" style="display:none;">
   <button type="button" class="lightbox-close-btn" id="btnCloseLightbox">✕</button>
   <div class="lightbox-content">

@@ -503,3 +503,23 @@ Enforced in `UpdateUIState()` by disabling buttons and the editor panel.
 2. Add the theme to the parallel arrays in `BuildSettingsPanel()`:
    - `themes()`, `themeEmoji()`, `themeSubs()`, `themeClrs()`
 3. Add a return value to `GetThemeAccent()`
+
+---
+
+## PC eBook Scanner & Local Digital Library
+
+Integrated directly into both `LibraryAppVB` (`Program.vb`) and the Web Portal (`web/index.html`, `web/app.js`, `web/styles.css`).
+
+### Database Extensions (`Books` in MS Access & `public.books` in Supabase)
+- `BookFormat` / `book_format` (`Physical`, `PDF`, `EPUB`, `MOBI`, `AZW3`, `DJVU`)
+- `FilePath` / `file_path` — Full local path to the eBook file on disk
+- `FileHash` / `file_hash` — Fast SHA-256 fingerprint (first 1 MB + last 1 MB + byte size) used to detect moved/renamed files on rescan and auto-relink without creating duplicates
+- `FileSizeBytes` / `file_size_bytes` — File byte size
+- `LinkStatus` / `link_status` (`Physical`, `Linked`, `Moved`, `Broken`)
+- `ExternalUrl` / `external_url` — Optional web reader or cloud mirror link
+
+### Key Desktop Features (`EbookScannerForm` & `MainForm`)
+- **Discovery & Noise Filters**: Scans configured root folders or all fixed local drives (skipping Windows, Program Files, AppData, Recycle Bin), with minimum KB threshold and excluded filename keyword filters (`invoice`, `receipt`, etc.).
+- **3-Stage Categorization**: (1) Lightweight PDF header & EPUB `.opf` ZIP XML metadata + parent folder inference, (2) Google Books + OpenLibrary + optional Gemini AI (`GeminiApiKey` setting) enrichment, (3) Inline editable preview grid before import.
+- **File Consolidation & Linking**: Keeps files in-place by default, or copies/moves them into `My K Library\eBooks\<Category>\`. Supports direct **Open Book**, **Open Folder** (`explorer.exe /select`), and the local companion endpoint `/api/open-local`.
+- **Rescan & Link Verification**: Seeded `'Digital Library'` collection plus format filters across all libraries; verifies file links and auto-relinks moved files via SHA-256 hash match.
